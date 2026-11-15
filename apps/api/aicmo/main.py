@@ -174,10 +174,25 @@ async def lifespan(app: FastAPI):
     log.info("api.shutdown")
 
 
+def _docs_urls_for_env(api_env: str) -> dict[str, str | None]:
+    """Interactive-docs + OpenAPI-schema URLs for the running environment.
+
+    Interactive API docs (/docs, /redoc) and the raw OpenAPI schema
+    (/openapi.json) expose the full API surface. Production disables all three
+    (None for each) so they are never served publicly; dev/staging keep them for
+    developer convenience. Passing None to FastAPI unregisters the route entirely
+    — there is no schema route to fetch, not merely a hidden one.
+    """
+    if api_env == "production":
+        return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    return {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}
+
+
 app = FastAPI(
     title="AI-CMO API",
     version="0.0.0",
     lifespan=lifespan,
+    **_docs_urls_for_env(settings.api_env),
 )
 
 app.add_middleware(
