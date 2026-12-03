@@ -1,35 +1,97 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aicmo.db.session import get_db
 from aicmo.modules.content import service
+from aicmo.modules.content.generation_executor import CONTENT_JOB_KIND
 from aicmo.modules.content.schemas import (
     GeneratedContentList,
     GeneratedContentResponse,
     GenerateRequest,
     UpdateRequest,
 )
+from aicmo.modules.generation import service as generation_service
+from aicmo.modules.generation.schemas import GenerationJobResponse
+from aicmo.queue.deps import get_arq_pool
+from aicmo.queue.enqueue import enqueue_tenant_job
 from aicmo.tenancy.context import TenantContext
 from aicmo.tenancy.dependencies import require_permission
 
 router = APIRouter(prefix="/content", tags=["content"])
 
+_QUEUE_UNAVAILABLE = "Content generation is temporarily unavailable. Please try again shortly."
+
 
 @router.post(
     "/generate",
-    response_model=GeneratedContentResponse,
-    status_code=status.HTTP_201_CREATED,
+    response_model=GenerationJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def generate_content(
     payload: GenerateRequest,
+    request: Request,
     session: AsyncSession = Depends(get_db),
     tenant: TenantContext = Depends(require_permission("content.create")),
-) -> GeneratedContentResponse:
-    return await service.generate(session, tenant=tenant, payload=payload)
+    pool: Any = Depends(get_arq_pool),
+) -> GenerationJobResponse:
+    """P0-2A — enqueue content generation on the ARQ worker; return a job id.
+
+    The LLM call runs in the worker (never in this request, never a synchronous
+    or in-process fallback). The client polls GET /api/v1/jobs/{id} and, once
+    completed, fetches the asset via GET /api/v1/content/{result_content_id}.
+    """
+    # 1. Authorize (require_permission) + validate input + RBAC-scoped ownership
+    #    + the usage quota — all BEFORE enqueuing, so a bad/over-quota request
+    #    fails fast with its usual 4xx instead of a job that can't succeed.
+    await service.validate_generation_request(session, tenant=tenant, payload=payload)
+
+    # 2. If the queue is unavailable, fail EXPLICITLY (503). Never fall back to
+    #    synchronous or in-process generation, and never create a job we can't
+    #    process.
+    if pool is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
+        )
+
+    # 3. Idempotency: a client-supplied key dedups accidental double-submits at
+    #    the DB (source of truth) — the same active job is reused, so no
+    #    duplicate generation or charge.
+    idempotency_key = (request.headers.get("X-Idempotency-Key") or "").strip() or None
+
+    job, reused = await generation_service.create_job(
+        session,
+        tenant=tenant,
+        kind=CONTENT_JOB_KIND,
+        request_payload=payload.model_dump(mode="json"),
+        idempotency_key=idempotency_key,
+    )
+    await session.commit()
+
+    if not reused:
+        # Dedup the transport too: the deterministic _job_id means a retried
+        # enqueue never double-runs this job.
+        enqueued = await enqueue_tenant_job(
+            pool,
+            "run_generation_job",
+            str(job.id),
+            tenant=tenant,
+            _job_id=f"gen:{job.id}",
+        )
+        if enqueued is None:
+            # Could not hand off to the worker — compensate so the job is never
+            # left orphaned in 'queued', then report unavailability.
+            await generation_service.mark_enqueue_failed(session, job_id=job.id)
+            await session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
+            )
+
+    return GenerationJobResponse.model_validate(job)
 
 
 @router.get("", response_model=GeneratedContentList)
@@ -56,9 +118,7 @@ async def get_content(
     session: AsyncSession = Depends(get_db),
     tenant: TenantContext = Depends(require_permission("library.view")),
 ) -> GeneratedContentResponse:
-    return await service.get_one(
-        session, tenant=tenant, content_id=content_id
-    )
+    return await service.get_one(session, tenant=tenant, content_id=content_id)
 
 
 @router.patch("/{content_id}", response_model=GeneratedContentResponse)
@@ -82,6 +142,4 @@ async def delete_content(
     session: AsyncSession = Depends(get_db),
     tenant: TenantContext = Depends(require_permission("content.delete")),
 ) -> None:
-    await service.delete_content(
-        session, tenant=tenant, content_id=content_id
-    )
+    await service.delete_content(session, tenant=tenant, content_id=content_id)

@@ -35,7 +35,10 @@ class AgentConversation(Base, TenantMixin, TimestampMixin):
     __tablename__ = "agent_conversations"
     __table_args__ = (
         CheckConstraint("status IN ('active', 'archived')", name="ck_agent_conversations_status"),
-        Index("ix_agent_conversations_brand", "brand_id"),
+        # P0-4B.1 — brand_id's single-col index is already provided by TenantMixin
+        # (ix_agent_conversations_brand_id); the former ix_agent_conversations_brand
+        # was a redundant duplicate on the same column and is removed. The
+        # (brand_id, updated_at) composite stays.
         Index("ix_agent_conversations_brand_updated", "brand_id", "updated_at"),
     )
 
@@ -59,7 +62,9 @@ class AgentMessage(Base, TenantMixin, TimestampMixin):
         ),
         UniqueConstraint("conversation_id", "seq", name="uq_agent_messages_conversation_seq"),
         Index("ix_agent_messages_conversation_seq", "conversation_id", "seq"),
-        Index("ix_agent_messages_brand", "brand_id"),
+        # P0-4B.1 — brand_id's single-col index is already provided by TenantMixin
+        # (ix_agent_messages_brand_id); the former ix_agent_messages_brand was a
+        # redundant duplicate on the same column and is removed.
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import Boolean, ForeignKey, String
+from sqlalchemy import Boolean, ForeignKey, Index, String, desc, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -14,6 +14,26 @@ class GeneratedContent(Base, TimestampMixin, TenantMixin):
     explicitly deletes it. `is_saved` is a 'favourite' flag for filtering."""
 
     __tablename__ = "generated_content"
+    # P0-4B — declare existing DB composite/partial indexes; drop redundant
+    # single-col brand_id index (composites lead with brand_id).
+    __table_args__ = (
+        Index("ix_generated_content_brand_concept", "brand_id", "concept_family"),
+        Index("ix_generated_content_brand_created", "brand_id", desc("created_at")),
+        Index("ix_generated_content_brand_id_created_at", "brand_id", desc("created_at")),
+        Index(
+            "ix_generated_content_brand_saved",
+            "brand_id",
+            desc("created_at"),
+            postgresql_where=text("is_saved"),
+        ),
+        Index("ix_generated_content_brand_type", "brand_id", "content_type"),
+        Index("ix_generated_content_trend_report_id", "trend_report_id"),
+        Index("ix_generated_content_user_created", "user_id", desc("created_at")),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4

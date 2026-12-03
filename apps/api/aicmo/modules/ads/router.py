@@ -1,35 +1,88 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aicmo.db.session import get_db
 from aicmo.modules.ads import service
+from aicmo.modules.ads.generation_executor import AD_JOB_KIND
 from aicmo.modules.ads.schemas import (
     GenerateAdRequest,
     GeneratedAdList,
     GeneratedAdResponse,
     UpdateAdRequest,
 )
+from aicmo.modules.generation import service as generation_service
+from aicmo.modules.generation.schemas import GenerationJobResponse
+from aicmo.queue.deps import get_arq_pool
+from aicmo.queue.enqueue import enqueue_tenant_job
 from aicmo.tenancy.context import TenantContext
 from aicmo.tenancy.dependencies import require_permission
 
 router = APIRouter(prefix="/ads", tags=["ads"])
 
+_QUEUE_UNAVAILABLE = "Ad generation is temporarily unavailable. Please try again shortly."
+
 
 @router.post(
     "/generate",
-    response_model=GeneratedAdResponse,
-    status_code=status.HTTP_201_CREATED,
+    response_model=GenerationJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def generate_ad(
     payload: GenerateAdRequest,
+    request: Request,
     session: AsyncSession = Depends(get_db),
     tenant: TenantContext = Depends(require_permission("content.create")),
-) -> GeneratedAdResponse:
-    return await service.generate(session, tenant=tenant, payload=payload)
+    pool: Any = Depends(get_arq_pool),
+) -> GenerationJobResponse:
+    """P0-2B — enqueue ad generation on the ARQ worker; return a job id.
+
+    The LLM text + the companion image render run in the worker (never in this
+    request, never a synchronous/in-process fallback). The client polls
+    GET /api/v1/jobs/{id} and, once completed, fetches the ad via
+    GET /api/v1/ads/{result_content_id}; the job's result_summary carries the
+    image-render status.
+    """
+    # Authorize + validate input + RBAC-scoped ownership + quota BEFORE enqueue.
+    await service.validate_generation_request(session, tenant=tenant, payload=payload)
+
+    # Queue unavailable → explicit 503. Never a synchronous/in-process fallback,
+    # never a queued job we can't process.
+    if pool is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
+        )
+
+    idempotency_key = (request.headers.get("X-Idempotency-Key") or "").strip() or None
+    job, reused = await generation_service.create_job(
+        session,
+        tenant=tenant,
+        kind=AD_JOB_KIND,
+        request_payload=payload.model_dump(mode="json"),
+        idempotency_key=idempotency_key,
+    )
+    await session.commit()
+
+    if not reused:
+        enqueued = await enqueue_tenant_job(
+            pool,
+            "run_generation_job",
+            str(job.id),
+            tenant=tenant,
+            _job_id=f"gen:{job.id}",
+        )
+        if enqueued is None:
+            await generation_service.mark_enqueue_failed(session, job_id=job.id)
+            await session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
+            )
+
+    return GenerationJobResponse.model_validate(job)
 
 
 @router.get("", response_model=GeneratedAdList)

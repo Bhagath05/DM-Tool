@@ -140,7 +140,9 @@ export class OpenAIImagesProvider implements CreativeProvider {
     format: CreativeFormat,
   ): Promise<CreativeResult> {
     const payload = buildVisualPayload(brief, format);
-    const visual = await api.visuals.generate(payload);
+    // P0-2C — visuals.generate is now asynchronous; generateAndAwait submits,
+    // polls, and returns the completed visual (with its auto-rendered image).
+    const visual = await api.visuals.generateAndAwait(payload);
     const assetUrl = String(
       (visual.output?.image_url as string | undefined) ??
         (visual.output?.url as string | undefined) ??

@@ -48,6 +48,18 @@ class ContentFolder(Base, TimestampMixin, TenantMixin):
 
     __tablename__ = "content_folders"
 
+    # P0-4B — brand_id is NULLABLE here (overrides TenantMixin's NOT NULL) to
+    # match the DB. Legacy folders predate reliable brand attribution and their
+    # ownership cannot be proven (no content FK; created_by_user_id→brand is
+    # ambiguous), so we never guess. New folders always set brand_id in the
+    # service layer, and all reads stay brand-scoped. Keeps the DB FK + index.
+    brand_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("brands.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
+    )
+
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )

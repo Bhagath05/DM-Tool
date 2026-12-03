@@ -16,6 +16,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -30,6 +31,10 @@ from aicmo.db.base import Base, TenantMixin, TimestampMixin
 
 class VideoScene(Base, TimestampMixin, TenantMixin):
     __tablename__ = "video_scene"
+    # P0-4B — declare existing DB composite index (no schema change).
+    __table_args__ = (
+        Index("ix_video_scene_project_index", "creative_project_id", "scene_index"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     creative_project_id: Mapped[uuid.UUID] = mapped_column(
@@ -46,6 +51,12 @@ class VideoScene(Base, TimestampMixin, TenantMixin):
 
 class VideoRender(Base, TimestampMixin, TenantMixin):
     __tablename__ = "video_render"
+    # P0-4B — declare existing DB indexes (no schema change).
+    __table_args__ = (
+        Index("ix_video_render_operation", "provider_operation_id"),
+        Index("ix_video_render_project", "creative_project_id"),
+        Index("ix_video_render_video_scene_id", "video_scene_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)

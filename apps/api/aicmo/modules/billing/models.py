@@ -22,9 +22,12 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
+    Index,
     Integer,
     String,
     Text,
+    desc,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -36,6 +39,13 @@ from aicmo.db.base import Base
 
 class Subscription(Base):
     __tablename__ = "subscription"
+    # P0-4B — declare existing DB FK + index (no schema change).
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["plan_slug"], ["plan.slug"], name="fk_subscription_plan", ondelete="RESTRICT"
+        ),
+        Index("ix_subscription_plan_slug", "plan_slug"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         PgUUID(as_uuid=True),
@@ -95,6 +105,11 @@ class Subscription(Base):
 
 class Invoice(Base):
     __tablename__ = "invoice"
+    # P0-4B — declare existing DB indexes (no schema change).
+    __table_args__ = (
+        Index("ix_invoice_org_status", "organization_id", "status", desc("period_end")),
+        Index("ix_invoice_subscription_id", "subscription_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         PgUUID(as_uuid=True),
@@ -151,6 +166,12 @@ class Invoice(Base):
 
 class UsageEvent(Base):
     __tablename__ = "usage_event"
+    # P0-4B — declare existing DB indexes (no schema change).
+    __table_args__ = (
+        Index("ix_usage_event_brand_id", "brand_id"),
+        Index("ix_usage_event_org_kind_time", "organization_id", "kind", desc("occurred_at")),
+        Index("ix_usage_event_user_id", "user_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         PgUUID(as_uuid=True),
@@ -196,6 +217,21 @@ class UsageEvent(Base):
 
 class BillingUpgradeRequest(Base):
     __tablename__ = "billing_upgrade_request"
+    # P0-4B — declare existing DB FKs + indexes (no schema change).
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["current_plan_slug"], ["plan.slug"],
+            name="fk_upgrade_request_current_plan", ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["requested_plan_slug"], ["plan.slug"],
+            name="fk_upgrade_request_requested_plan", ondelete="RESTRICT",
+        ),
+        Index("ix_billing_upgrade_request_current_plan_slug", "current_plan_slug"),
+        Index("ix_billing_upgrade_request_requested_by_user_id", "requested_by_user_id"),
+        Index("ix_billing_upgrade_request_requested_plan_slug", "requested_plan_slug"),
+        Index("ix_upgrade_request_org_status", "organization_id", "status", desc("created_at")),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         PgUUID(as_uuid=True),

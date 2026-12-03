@@ -49,7 +49,7 @@ vi.mock("@/lib/api", async () => {
   return {
     ...actual,
     api: {
-      content: { generate: (...args: unknown[]) => generateMock(...args) },
+      content: { generateAndAwait: (...args: unknown[]) => generateMock(...args) },
       business: { get: () => businessGetMock() },
     },
   };

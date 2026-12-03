@@ -55,6 +55,13 @@ class Belief(Base, TenantMixin, TimestampMixin):
         Index("ix_beliefs_superseded_by", "superseded_by_id"),
     )
 
+    # P0-4B.1 — brand_id's single-col index is redundant: ix_beliefs_brand_category
+    # /subject/status all lead with brand_id. Override TenantMixin's index=True to
+    # index=False (FK + NOT NULL preserved).
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
+
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     category: Mapped[str] = mapped_column(String(24), nullable=False)
     # Stable key for supersession/lookup within (brand, category), e.g.

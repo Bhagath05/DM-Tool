@@ -122,6 +122,32 @@ async def monitor_system_cron(ctx: dict) -> dict:
             slow_queries=slow["breached"],
         )
 
+    # P0-2A.1 — reclaim/fail abandoned async generation jobs (worker-death
+    # recovery). Reuses this existing every-minute cron. Best-effort: a sweep
+    # failure must never break the health report. Status-only + atomic, so it
+    # cannot create content or billing (see service.sweep_abandoned_jobs).
+    try:
+        from aicmo.db.session import SessionLocal
+        from aicmo.modules.generation.service import sweep_abandoned_jobs
+
+        async with SessionLocal() as _s:
+            report["generation_abandoned_swept"] = await sweep_abandoned_jobs(_s)
+    except Exception as e:  # maintenance sweep never fails the health report
+        log.warning("generation.sweep_failed", error=str(e)[:200])
+
+    # P0-2E — record-level backstop: reconcile strategy records left 'pending'
+    # whose generation job reached a terminal 'failed' state (timeout/worker
+    # death/stale sweep). Runs after the job sweep. Status-only + best-effort;
+    # never runs an LLM or touches billing.
+    try:
+        from aicmo.db.session import SessionLocal
+        from aicmo.modules.strategist.service import reconcile_abandoned_strategies
+
+        async with SessionLocal() as _s:
+            report["strategy_records_reconciled"] = await reconcile_abandoned_strategies(_s)
+    except Exception as e:  # reconciliation never fails the health report
+        log.warning("strategist.reconcile_failed", error=str(e)[:200])
+
     return report
 
 

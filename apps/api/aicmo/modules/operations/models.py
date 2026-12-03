@@ -14,7 +14,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -26,6 +26,10 @@ class MetricSnapshot(Base, TimestampMixin, TenantMixin):
     truth for trend/event detection."""
 
     __tablename__ = "metric_snapshots"
+    # P0-4B — declare existing DB composite index (no schema change).
+    __table_args__ = (
+        Index("ix_metric_snapshots_brand_captured", "brand_id", "captured_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -91,6 +95,10 @@ class DetectedEvent(Base, TimestampMixin, TenantMixin):
     re-emitted every cycle."""
 
     __tablename__ = "detected_events"
+    # P0-4B — declare existing DB composite index (no schema change).
+    __table_args__ = (
+        Index("ix_detected_events_brand_status", "brand_id", "status"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -180,6 +188,10 @@ class ScheduledWork(Base, TimestampMixin, TenantMixin):
     permit; by default every item awaits human approval."""
 
     __tablename__ = "scheduled_work"
+    # P0-4B — declare existing DB composite index (no schema change).
+    __table_args__ = (
+        Index("ix_scheduled_work_brand_status", "brand_id", "status"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -236,6 +248,10 @@ class OperationsNotification(Base, TimestampMixin, TenantMixin):
     notifies once."""
 
     __tablename__ = "operations_notifications"
+    # P0-4B — declare existing DB composite index (no schema change).
+    __table_args__ = (
+        Index("ix_operations_notifications_brand_read", "brand_id", "read"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4

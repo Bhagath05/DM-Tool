@@ -62,6 +62,8 @@ from aicmo.modules.business_brain.tasks import (  # noqa: E402
     run_business_brain_research,
     run_business_brain_website_research,
 )
+from aicmo.modules.generation.service import GENERATION_JOB_TIMEOUT_SECONDS  # noqa: E402
+from aicmo.modules.generation.tasks import run_generation_job  # noqa: E402
 from aicmo.modules.integrations.tasks import collect_metrics_cron  # noqa: E402
 from aicmo.modules.operations.tasks import operations_cycle_cron  # noqa: E402
 from aicmo.modules.publishing.tasks import (  # noqa: E402
@@ -75,6 +77,18 @@ from aicmo.queue.reference import echo_tenant_job  # noqa: E402
 
 ALL_JOBS: list = [
     echo_tenant_job,
+    # P0-2A — asynchronous LLM generation (content pilot; kind-dispatched).
+    # Explicit, bounded policy: GENERATION_JOB_TIMEOUT_SECONDS per attempt, at
+    # most 2 tries. Idempotent + crash-recoverable: the job runner's atomic claim
+    # reclaims only jobs idle past this same timeout, so a retry never double-runs
+    # a live attempt or double-charges. The timeout and the stale-reclaim bound
+    # are the SAME constant so they can't drift.
+    func(
+        run_generation_job,
+        name="run_generation_job",
+        timeout=GENERATION_JOB_TIMEOUT_SECONDS,
+        max_tries=2,
+    ),
     generate_video_stub,
     render_design_video,
     evaluate_advisor_outcomes,

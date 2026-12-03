@@ -5,7 +5,17 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, Numeric, String, Text, func
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -14,6 +24,20 @@ from aicmo.db.base import Base, TenantMixin, TimestampMixin
 
 class AdvisorRecommendation(Base, TimestampMixin, TenantMixin):
     __tablename__ = "advisor_recommendations"
+    # P0-4B — declare existing DB composite indexes (no schema change).
+    __table_args__ = (
+        Index("ix_advisor_recommendations_brand_fingerprint", "brand_id", "source_fingerprint"),
+        Index("ix_advisor_recommendations_brand_status_created", "brand_id", "status", "created_at"),
+        Index("ix_advisor_recommendations_brand_type_created", "brand_id", "record_type", "created_at"),
+    )
+
+    # P0-4B — brand_id's single-col index is redundant (the composites above lead
+    # with brand_id); override TenantMixin's index=True to avoid a duplicate.
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("brands.id", ondelete="CASCADE"),
+        nullable=False,
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(255), index=True)
@@ -61,12 +85,24 @@ class AdvisorRecommendation(Base, TimestampMixin, TenantMixin):
 
 class AdvisorOutcome(Base, TimestampMixin):
     __tablename__ = "advisor_outcomes"
+    __table_args__ = (
+        Index(
+            "ix_advisor_outcomes_brand_status_evaluate",
+            "brand_id",
+            "evaluation_status",
+            "evaluate_after",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
+    # P0-4B — add existing DB FK; drop redundant single-col index (composite above
+    # leads with brand_id). No schema change.
     brand_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), index=True, nullable=False
+        UUID(as_uuid=True),
+        ForeignKey("brands.id", ondelete="CASCADE"),
+        nullable=False,
     )
     recommendation_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -91,11 +127,23 @@ class AdvisorOutcome(Base, TimestampMixin):
 
 class AdvisorEffectivenessScore(Base, TimestampMixin):
     __tablename__ = "advisor_effectiveness_scores"
+    __table_args__ = (
+        UniqueConstraint(
+            "brand_id",
+            "dimension",
+            "dimension_key",
+            name="uq_advisor_effectiveness_brand_dim_key",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
-    brand_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), index=True)
+    # P0-4B — add existing DB FK; drop redundant single-col index (the unique
+    # constraint above leads with brand_id). No schema change.
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE")
+    )
     dimension: Mapped[str] = mapped_column(String(32))
     dimension_key: Mapped[str] = mapped_column(String(64))
     sample_size: Mapped[int] = mapped_column(Integer, default=0)
@@ -108,11 +156,23 @@ class AdvisorEffectivenessScore(Base, TimestampMixin):
 
 class AdvisorAgentReport(Base):
     __tablename__ = "advisor_agent_reports"
+    __table_args__ = (
+        Index(
+            "ix_advisor_agent_reports_brand_type_period",
+            "brand_id",
+            "report_type",
+            "period_end",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
-    brand_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), index=True)
+    # P0-4B — add existing DB FK; drop redundant single-col index (composite above
+    # leads with brand_id). report_type keeps its own index (genuine). No schema change.
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE")
+    )
     report_type: Mapped[str] = mapped_column(String(32), index=True)
     period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))

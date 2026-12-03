@@ -142,7 +142,9 @@ export function Studio() {
         landing_page_id: form.landing_page_id ?? undefined,
       };
       try {
-        const out = await api.content.generate(payload);
+        // P0-2A — generation now runs on the worker: submit → poll → fetch.
+        // The `generating` spinner covers the full async duration.
+        const out = await api.content.generateAndAwait(payload);
         setResult(out);
         loadRecent();
       } catch (e) {

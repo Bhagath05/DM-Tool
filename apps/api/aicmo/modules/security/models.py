@@ -18,7 +18,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, Index, String, Text, desc, func, text
 from sqlalchemy.dialects.postgresql import INET, JSONB
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -28,6 +28,16 @@ from aicmo.db.base import Base
 
 class UserSession(Base):
     __tablename__ = "user_session"
+    # P0-4B — declare existing DB partial composite; drop redundant single-col
+    # user_id index (composite leads with user_id) via the override below.
+    __table_args__ = (
+        Index(
+            "ix_user_session_user_recent",
+            "user_id",
+            desc("last_seen_at"),
+            postgresql_where=text("(revoked_at IS NULL)"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         PgUUID(as_uuid=True),
@@ -38,7 +48,6 @@ class UserSession(Base):
         PgUUID(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     clerk_session_id: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
     user_agent: Mapped[str | None] = mapped_column(Text(), nullable=True)
@@ -78,6 +87,21 @@ class UserSession(Base):
 
 class SecurityEvent(Base):
     __tablename__ = "security_event"
+    # P0-4B — declare existing DB partial/desc indexes (no schema change).
+    __table_args__ = (
+        Index(
+            "ix_security_event_org_recent",
+            "organization_id",
+            desc("occurred_at"),
+            postgresql_where=text("(organization_id IS NOT NULL)"),
+        ),
+        Index(
+            "ix_security_event_session",
+            "clerk_session_id",
+            postgresql_where=text("(clerk_session_id IS NOT NULL)"),
+        ),
+        Index("ix_security_event_user_recent", "user_id", desc("occurred_at")),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         PgUUID(as_uuid=True),

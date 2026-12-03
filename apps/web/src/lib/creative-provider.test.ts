@@ -77,7 +77,7 @@ describe("OpenAIImagesProvider", () => {
   let generateSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
-    generateSpy = vi.spyOn(api.api.visuals, "generate").mockResolvedValue({
+    generateSpy = vi.spyOn(api.api.visuals, "generateAndAwait").mockResolvedValue({
       id: "v-1",
       user_id: "u",
       business_profile_id: "bp",
