@@ -338,7 +338,11 @@ def _apply_session_guards(bind) -> None:
     CONCURRENTLY build mid-flight only yields an invalid index and churn —
     recovery, not a timeout, is the safety mechanism. ``lock_timeout`` bounds
     only lock acquisition."""
-    bind.execute(sa.text(f"SET lock_timeout = '{_LOCK_TIMEOUT}'"))
+    # Parameterized set_config (session-level, is_local=false) is equivalent to
+    # ``SET lock_timeout = '<value>'`` but binds the value instead of
+    # interpolating it into the SQL text (no injection surface; the value is a
+    # trusted constant regardless).
+    bind.execute(sa.text("SELECT set_config('lock_timeout', :v, false)"), {"v": _LOCK_TIMEOUT})
     bind.execute(sa.text("SET statement_timeout = 0"))
     bind.execute(sa.text("SET idle_in_transaction_session_timeout = 0"))
 
