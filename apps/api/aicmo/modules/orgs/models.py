@@ -7,11 +7,13 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -28,11 +30,24 @@ class Organization(Base, TimestampMixin):
     """
 
     __tablename__ = "organizations"
+    # P0-4B — declare existing DB (partial) indexes alongside existing
+    # constraints (no schema change).
     __table_args__ = (
         UniqueConstraint("slug", name="uq_organizations_slug"),
         CheckConstraint(
             "status IN ('active', 'archived', 'deleted')",
             name="ck_organizations_status",
+        ),
+        Index(
+            "ix_organizations_active",
+            "status",
+            postgresql_where=text("((status)::text = 'active'::text)"),
+        ),
+        Index("ix_organizations_owner", "owner_user_id"),
+        Index(
+            "ix_organizations_owner_active",
+            "owner_user_id",
+            postgresql_where=text("((status)::text <> 'deleted'::text)"),
         ),
     )
 
@@ -76,10 +91,23 @@ class OrganizationMember(Base, TimestampMixin):
     """
 
     __tablename__ = "organization_members"
+    # P0-4B — declare existing DB (partial) indexes alongside existing
+    # constraint (no schema change).
     __table_args__ = (
         CheckConstraint(
             "status IN ('active', 'suspended', 'removed')",
             name="ck_org_members_status",
+        ),
+        Index("ix_org_members_org_user", "organization_id", "user_id"),
+        Index("ix_org_members_user_status", "user_id", "status"),
+        Index("ix_organization_members_invited_by_user_id", "invited_by_user_id"),
+        Index("ix_organization_members_last_active_brand_id", "last_active_brand_id"),
+        Index(
+            "uq_org_members_org_user_active",
+            "organization_id",
+            "user_id",
+            unique=True,
+            postgresql_where=text("((status)::text = 'active'::text)"),
         ),
     )
 
@@ -118,10 +146,13 @@ class MemberRole(Base):
     """
 
     __tablename__ = "member_roles"
+    # P0-4B — declare existing DB indexes alongside existing constraint.
     __table_args__ = (
         UniqueConstraint(
             "member_id", "role_id", name="uq_member_roles_member_role"
         ),
+        Index("ix_member_roles_assigned_by_user_id", "assigned_by_user_id"),
+        Index("ix_member_roles_role_id", "role_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

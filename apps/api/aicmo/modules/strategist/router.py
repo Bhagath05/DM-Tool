@@ -1,7 +1,11 @@
 """Marketing Strategist HTTP surface.
 
-  POST /strategist/generate  — kick off strategy generation (async); returns a
-                               pending record. content.create (costs an LLM call).
+  POST /strategist/generate  — enqueue strategy generation on the ARQ worker;
+                               returns 202 + a job (content.create). The single
+                               LLM call runs in the worker, which fills in a
+                               pre-created pending strategy record; the client
+                               polls GET /strategist/latest (record) or
+                               GET /api/v1/jobs/{id} (job).
   GET  /strategist/latest    — the current strategy. analytics.view.
   GET  /strategist           — strategy history. analytics.view.
 
@@ -10,73 +14,84 @@ All tenant-scoped via require_permission; every query filters by brand_id.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aicmo.db.session import get_db
-from aicmo.modules.learning import feedback as learning_feedback
-from aicmo.modules.onboarding import service as onboarding_service
-from aicmo.modules.onboarding.schemas import BusinessProfileResponse
+from aicmo.modules.generation import service as generation_service
+from aicmo.modules.generation.schemas import GenerationJobResponse
 from aicmo.modules.strategist import service
 from aicmo.modules.strategist.schemas import (
     MarketingStrategyList,
     MarketingStrategyResponse,
 )
+from aicmo.queue.deps import get_arq_pool
+from aicmo.queue.enqueue import enqueue_tenant_job
 from aicmo.tenancy.context import TenantContext
 from aicmo.tenancy.dependencies import require_permission
 
 router = APIRouter(prefix="/strategist", tags=["strategist"])
 
+_QUEUE_UNAVAILABLE = "Strategy generation is temporarily unavailable. Please try again shortly."
+
 
 @router.post(
     "/generate",
-    response_model=MarketingStrategyResponse,
-    status_code=status.HTTP_201_CREATED,
+    response_model=GenerationJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def generate(
-    background: BackgroundTasks,
+    request: Request,
     session: AsyncSession = Depends(get_db),
     tenant: TenantContext = Depends(require_permission("content.create")),
-) -> MarketingStrategyResponse:
-    profile_row = await onboarding_service.get_profile_or_none(session, tenant.brand_id)
-    if profile_row is None:
+    pool: Any = Depends(get_arq_pool),
+) -> GenerationJobResponse:
+    """P0-2E — enqueue strategy generation on the ARQ worker (no FastAPI
+    BackgroundTasks). Validates the profile BEFORE enqueuing; a pending record +
+    queued job are created atomically; at most one strategy job is active per
+    brand (same key reuses, a different key while active → 409)."""
+    # Authorize + validate (profile 409) BEFORE enqueuing. No quota/metering
+    # (strategist is intentionally no-billing — preserved).
+    await service.validate_generation_request(session, tenant=tenant)
+
+    if pool is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
+        )
+
+    idempotency_key = (request.headers.get("X-Idempotency-Key") or "").strip() or None
+    try:
+        job, record, reused = await service.submit_strategy_job(
+            session, tenant=tenant, idempotency_key=idempotency_key
+        )
+    except service.StrategyJobConflictError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Complete your business profile before generating a strategy.",
+            detail="A strategy generation is already in progress for this brand.",
+        ) from exc
+
+    if not reused:
+        enqueued = await enqueue_tenant_job(
+            pool,
+            "run_generation_job",
+            str(job.id),
+            tenant=tenant,
+            _job_id=f"gen:{job.id}",
         )
-    snapshot = BusinessProfileResponse.model_validate(profile_row)
-    # Module 6 — feed the brand's learned lessons into the strategy (cheap read
-    # on the request path; the block is empty until the Learning Engine has run).
-    learning_block = await learning_feedback.learning_context_block(
-        session, brand_id=tenant.brand_id, module="strategy"
-    )
-    # Phase 4.3 — feed the brand's active goals into the strategy.
-    from aicmo.modules.operations import goals as ops_goals
+        if enqueued is None:
+            # Could not hand off to the worker — compensate so NEITHER the job
+            # nor its pending record is left orphaned, then report unavailability.
+            await generation_service.mark_enqueue_failed(session, job_id=job.id)
+            record.status = "failed"
+            record.error = "Could not enqueue the strategy job — the queue was unavailable."
+            await session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
+            )
 
-    goals_block = await ops_goals.active_goals_context(
-        session, brand_id=tenant.brand_id
-    )
-    # Phase 7.15 — ground the strategy in the brand's evidence-graded beliefs
-    # (what it has actually learned) and record the explainable provenance.
-    from aicmo.modules.strategist import grounding
-
-    belief_block, evidence = await grounding.resolve_strategy_evidence(session, tenant=tenant)
-    # Phase 7.20 Stage 3b.2 — read-only, brand-scoped Business Economics context
-    # (resolved on the request path; reuses the canonical facet accessor + renderer).
-    economics_block = await grounding.resolve_strategy_economics(session, tenant=tenant)
-    record = await service.create_pending(session, tenant=tenant)
-    # Generate off the request path (big LLM call); the client polls /latest.
-    background.add_task(
-        service.run_strategy,
-        str(record.id),
-        snapshot,
-        learning_block,
-        goals_block,
-        belief_block,
-        evidence.model_dump(mode="json"),
-        economics_block=economics_block,
-    )
-    return MarketingStrategyResponse.model_validate(record)
+    return GenerationJobResponse.model_validate(job)
 
 
 @router.get("/latest", response_model=MarketingStrategyResponse)

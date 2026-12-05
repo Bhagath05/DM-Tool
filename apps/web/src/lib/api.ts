@@ -927,6 +927,37 @@ export interface ContentSearchResult {
   offset: number;
 }
 
+/** P0-2A — asynchronous generation job. POST /content/generate returns one of
+ *  these (202); the client polls GET /api/v1/jobs/{id} until it is terminal. */
+export type GenerationJobStatus = "queued" | "running" | "completed" | "failed";
+
+/** Best-effort companion image-render outcome for an ad job (P0-2B). */
+export type ImageRenderState =
+  | "rendered"
+  | "not_rendered"
+  | "quota_exhausted"
+  | "provider_failed";
+
+export interface ImageRenderStatus {
+  state: ImageRenderState;
+  detail?: string;
+}
+
+export interface GenerationJob {
+  id: string;
+  kind: string;
+  status: GenerationJobStatus;
+  result_content_id: string | null;
+  error_category: string | null;
+  error_message: string | null;
+  /** Small non-sensitive result summary — e.g. { image_render: {...} } for ads. */
+  result_summary: { image_render?: ImageRenderStatus } | null;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
 export interface ContentSearchParams {
   q?: string;
   content_type?: ContentType;
@@ -3432,11 +3463,56 @@ export const api = {
       }),
   },
   campaigns: {
-    generate: (payload: GenerateCampaignPayload) =>
-      request<CampaignPlan>("/api/v1/campaigns/generate", {
+    /** P0-2D — submit campaign-plan generation to the worker; returns a job (202).
+     *  Prefer `generateAndAwait`, which polls the job then fetches the completed
+     *  plan (with its per-day share URLs). */
+    generate: (payload: GenerateCampaignPayload, opts?: { idempotencyKey?: string }) =>
+      request<GenerationJob>("/api/v1/campaigns/generate", {
         method: "POST",
         body: JSON.stringify(payload),
+        headers: opts?.idempotencyKey
+          ? { "X-Idempotency-Key": opts.idempotencyKey }
+          : undefined,
       }),
+    /** Submit → poll the job → fetch the finished campaign plan. On failure
+     *  throws an ApiError whose `body` carries `{ category }` so the UI can tell
+     *  a terminal day-count mismatch (CampaignPlanIncompleteError) from other
+     *  failures. */
+    generateAndAwait: async (
+      payload: GenerateCampaignPayload,
+      opts?: { onStatus?: (status: GenerationJobStatus) => void },
+    ): Promise<CampaignPlan> => {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      const job = await request<GenerationJob>("/api/v1/campaigns/generate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "X-Idempotency-Key": idempotencyKey },
+      });
+      opts?.onStatus?.(job.status);
+      const deadline = Date.now() + 120_000;
+      let current: GenerationJob = job;
+      while (current.status === "queued" || current.status === "running") {
+        if (Date.now() > deadline) {
+          throw new ApiError(
+            "Generation is taking longer than expected. Please try again.",
+            504,
+            null,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+        current = await request<GenerationJob>(`/api/v1/jobs/${job.id}`);
+        opts?.onStatus?.(current.status);
+      }
+      if (current.status !== "completed" || !current.result_content_id) {
+        throw new ApiError(
+          current.error_message || "Campaign generation failed. Please try again.",
+          502,
+          { category: current.error_category },
+        );
+      }
+      return request<CampaignPlan>(`/api/v1/campaigns/${current.result_content_id}`);
+    },
     list: async (params: {
       saved_only?: boolean;
       campaign_type?: CampaignType;
@@ -3461,11 +3537,59 @@ export const api = {
       request<null>(`/api/v1/campaigns/${id}`, { method: "DELETE" }),
   },
   visuals: {
-    generate: (payload: GenerateVisualPayload) =>
-      request<GeneratedVisual>("/api/v1/visuals/generate", {
+    /** P0-2C — submit visual generation to the worker; returns a job (202).
+     *  Prefer `generateAndAwait`, which polls + fetches the completed visual
+     *  (with its auto-rendered image). The image render is STRICT: for image
+     *  types a render failure fails the job. */
+    generate: (payload: GenerateVisualPayload, opts?: { idempotencyKey?: string }) =>
+      request<GenerationJob>("/api/v1/visuals/generate", {
         method: "POST",
         body: JSON.stringify(payload),
+        headers: opts?.idempotencyKey
+          ? { "X-Idempotency-Key": opts.idempotencyKey }
+          : undefined,
       }),
+    /** Submit → poll the job → fetch the finished visual (its auto-rendered
+     *  image is in `renders`). On failure throws an ApiError whose `body`
+     *  carries `{ category }` so the UI can tell quota exhaustion
+     *  (VisualImageQuotaExhaustedError) from provider failure. */
+    generateAndAwait: async (
+      payload: GenerateVisualPayload,
+      opts?: { onStatus?: (status: GenerationJobStatus) => void },
+    ): Promise<GeneratedVisual> => {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      const job = await request<GenerationJob>("/api/v1/visuals/generate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "X-Idempotency-Key": idempotencyKey },
+      });
+      opts?.onStatus?.(job.status);
+      const deadline = Date.now() + 120_000;
+      let current: GenerationJob = job;
+      while (current.status === "queued" || current.status === "running") {
+        if (Date.now() > deadline) {
+          throw new ApiError(
+            "Generation is taking longer than expected. Please try again.",
+            504,
+            null,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+        current = await request<GenerationJob>(`/api/v1/jobs/${job.id}`);
+        opts?.onStatus?.(current.status);
+      }
+      if (current.status !== "completed" || !current.result_content_id) {
+        throw new ApiError(
+          current.error_message || "Visual generation failed. Please try again.",
+          502,
+          { category: current.error_category },
+        );
+      }
+      return request<GeneratedVisual>(
+        `/api/v1/visuals/${current.result_content_id}`,
+      );
+    },
     list: async (params: {
       saved_only?: boolean;
       visual_type?: VisualType;
@@ -3504,11 +3628,58 @@ export const api = {
       request<RenderQuotaStatus>("/api/v1/visuals/render-quota"),
   },
   ads: {
-    generate: (payload: GenerateAdPayload) =>
-      request<GeneratedAd>("/api/v1/ads/generate", {
+    /** P0-2B — submit ad generation to the worker; returns a job (202).
+     *  Prefer `generateAndAwait`, which polls + fetches the ad + image status. */
+    generate: (payload: GenerateAdPayload, opts?: { idempotencyKey?: string }) =>
+      request<GenerationJob>("/api/v1/ads/generate", {
         method: "POST",
         body: JSON.stringify(payload),
+        headers: opts?.idempotencyKey
+          ? { "X-Idempotency-Key": opts.idempotencyKey }
+          : undefined,
       }),
+    /** Submit → poll the job → fetch the finished ad. The companion image is
+     *  best-effort: `imageRender` reports rendered / quota_exhausted /
+     *  provider_failed so the UI can show a notice. A per-call idempotency key
+     *  makes an accidental double-submit reuse the same job. */
+    generateAndAwait: async (
+      payload: GenerateAdPayload,
+      opts?: { onStatus?: (status: GenerationJobStatus) => void },
+    ): Promise<{ ad: GeneratedAd; imageRender: ImageRenderStatus | null }> => {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      const job = await request<GenerationJob>("/api/v1/ads/generate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "X-Idempotency-Key": idempotencyKey },
+      });
+      opts?.onStatus?.(job.status);
+      const deadline = Date.now() + 120_000;
+      let current: GenerationJob = job;
+      while (current.status === "queued" || current.status === "running") {
+        if (Date.now() > deadline) {
+          throw new ApiError(
+            "Generation is taking longer than expected. Please try again.",
+            504,
+            null,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+        current = await request<GenerationJob>(`/api/v1/jobs/${job.id}`);
+        opts?.onStatus?.(current.status);
+      }
+      if (current.status !== "completed" || !current.result_content_id) {
+        throw new ApiError(
+          current.error_message || "Ad generation failed. Please try again.",
+          502,
+          null,
+        );
+      }
+      const ad = await request<GeneratedAd>(
+        `/api/v1/ads/${current.result_content_id}`,
+      );
+      return { ad, imageRender: current.result_summary?.image_render ?? null };
+    },
     list: async (params: {
       saved_only?: boolean;
       ad_type?: AdType;
@@ -3535,11 +3706,56 @@ export const api = {
       request<null>(`/api/v1/ads/${id}`, { method: "DELETE" }),
   },
   content: {
-    generate: (payload: GenerateContentPayload) =>
-      request<GeneratedContent>("/api/v1/content/generate", {
+    /** P0-2A — submit content generation to the worker; returns a job (202).
+     *  Prefer `generateAndAwait` which also polls + fetches the result. */
+    generate: (payload: GenerateContentPayload, opts?: { idempotencyKey?: string }) =>
+      request<GenerationJob>("/api/v1/content/generate", {
         method: "POST",
         body: JSON.stringify(payload),
+        headers: opts?.idempotencyKey
+          ? { "X-Idempotency-Key": opts.idempotencyKey }
+          : undefined,
       }),
+    /** Submit → poll the job → fetch the finished content. A per-call
+     *  idempotency key makes an accidental double-submit reuse the same job
+     *  (no duplicate generation). `onStatus` drives a progress indicator. */
+    generateAndAwait: async (
+      payload: GenerateContentPayload,
+      opts?: { onStatus?: (status: GenerationJobStatus) => void },
+    ): Promise<GeneratedContent> => {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      const job = await request<GenerationJob>("/api/v1/content/generate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "X-Idempotency-Key": idempotencyKey },
+      });
+      opts?.onStatus?.(job.status);
+      const deadline = Date.now() + 120_000; // bounded client-side wait
+      let current: GenerationJob = job;
+      while (current.status === "queued" || current.status === "running") {
+        if (Date.now() > deadline) {
+          throw new ApiError(
+            "Generation is taking longer than expected. Please try again.",
+            504,
+            null,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+        current = await request<GenerationJob>(`/api/v1/jobs/${job.id}`);
+        opts?.onStatus?.(current.status);
+      }
+      if (current.status !== "completed" || !current.result_content_id) {
+        throw new ApiError(
+          current.error_message || "Generation failed. Please try again.",
+          502,
+          null,
+        );
+      }
+      return request<GeneratedContent>(
+        `/api/v1/content/${current.result_content_id}`,
+      );
+    },
     byId: (id: string) =>
       request<GeneratedContent>(`/api/v1/content/${id}`),
     list: async (params: {

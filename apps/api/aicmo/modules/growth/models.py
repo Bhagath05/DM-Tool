@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -61,6 +61,17 @@ class GrowthObjective(Base, TimestampMixin, TenantMixin):
     `objective_kind` is the outcome category. No industry column."""
 
     __tablename__ = "growth_objective"
+    # P0-4B — declare existing DB indexes (partial active + extra brand/kind;
+    # brand_id single-col index stays — the DB keeps it, so not redundant).
+    __table_args__ = (
+        Index(
+            "ix_growth_objective_active",
+            "brand_id",
+            postgresql_where=text("((status)::text = 'active'::text)"),
+        ),
+        Index("ix_growth_objective_brand", "brand_id"),
+        Index("ix_growth_objective_objective_kind", "objective_kind"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)

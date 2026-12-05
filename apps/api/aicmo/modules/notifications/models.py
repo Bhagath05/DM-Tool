@@ -17,7 +17,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, func
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -26,6 +26,11 @@ from aicmo.db.base import Base
 
 class NotificationPreference(Base):
     __tablename__ = "notification_preference"
+    # P0-4B — declare existing DB indexes (no schema change).
+    __table_args__ = (
+        Index("ix_notification_preference_dispatch", "category", "channel", "enabled"),
+        Index("ix_notification_preference_organization_id", "organization_id"),
+    )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
         PgUUID(as_uuid=True),

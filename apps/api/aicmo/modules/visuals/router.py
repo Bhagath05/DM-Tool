@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aicmo.db.session import get_db
+from aicmo.modules.generation import service as generation_service
+from aicmo.modules.generation.schemas import GenerationJobResponse
 from aicmo.modules.visuals import render as render_service
 from aicmo.modules.visuals import service
+from aicmo.modules.visuals.generation_executor import VISUAL_JOB_KIND
 from aicmo.modules.visuals.render_schemas import (
     RenderedVisualList,
     RenderedVisualResponse,
@@ -15,28 +19,75 @@ from aicmo.modules.visuals.render_schemas import (
     RenderRequest,
 )
 from aicmo.modules.visuals.schemas import (
-    GenerateVisualRequest,
     GeneratedVisualList,
     GeneratedVisualResponse,
+    GenerateVisualRequest,
     UpdateVisualRequest,
 )
+from aicmo.queue.deps import get_arq_pool
+from aicmo.queue.enqueue import enqueue_tenant_job
 from aicmo.tenancy.context import TenantContext
 from aicmo.tenancy.dependencies import require_permission
 
 router = APIRouter(prefix="/visuals", tags=["visuals"])
 
+_QUEUE_UNAVAILABLE = "Visual generation is temporarily unavailable. Please try again shortly."
+
 
 @router.post(
     "/generate",
-    response_model=GeneratedVisualResponse,
-    status_code=status.HTTP_201_CREATED,
+    response_model=GenerationJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def generate_visual(
     payload: GenerateVisualRequest,
+    request: Request,
     session: AsyncSession = Depends(get_db),
     tenant: TenantContext = Depends(require_permission("content.create")),
-) -> GeneratedVisualResponse:
-    return await service.generate(session, tenant=tenant, payload=payload)
+    pool: Any = Depends(get_arq_pool),
+) -> GenerationJobResponse:
+    """P0-2C — enqueue visual generation on the ARQ worker; return a job id.
+
+    The LLM brief + the (strict) image render run in the worker (never in this
+    request, never a synchronous/in-process fallback). The client polls
+    GET /api/v1/jobs/{id} and, once completed, fetches the visual via
+    GET /api/v1/visuals/{result_content_id} (which returns its renders). The
+    manual re-render endpoint below stays synchronous and unchanged.
+    """
+    # Authorize + validate input + RBAC-scoped ownership + quota BEFORE enqueue.
+    await service.validate_generation_request(session, tenant=tenant, payload=payload)
+
+    if pool is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
+        )
+
+    idempotency_key = (request.headers.get("X-Idempotency-Key") or "").strip() or None
+    job, reused = await generation_service.create_job(
+        session,
+        tenant=tenant,
+        kind=VISUAL_JOB_KIND,
+        request_payload=payload.model_dump(mode="json"),
+        idempotency_key=idempotency_key,
+    )
+    await session.commit()
+
+    if not reused:
+        enqueued = await enqueue_tenant_job(
+            pool,
+            "run_generation_job",
+            str(job.id),
+            tenant=tenant,
+            _job_id=f"gen:{job.id}",
+        )
+        if enqueued is None:
+            await generation_service.mark_enqueue_failed(session, job_id=job.id)
+            await session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
+            )
+
+    return GenerationJobResponse.model_validate(job)
 
 
 @router.get("", response_model=GeneratedVisualList)
@@ -128,7 +179,5 @@ async def list_renders(
     session: AsyncSession = Depends(get_db),
     tenant: TenantContext = Depends(require_permission("library.view")),
 ) -> RenderedVisualList:
-    items = await render_service.list_renders(
-        session, tenant=tenant, visual_id=visual_id
-    )
+    items = await render_service.list_renders(session, tenant=tenant, visual_id=visual_id)
     return RenderedVisualList(items=items)

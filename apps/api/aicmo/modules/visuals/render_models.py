@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import ForeignKey, Integer, String, Text
+from sqlalchemy import ForeignKey, Index, Integer, String, Text, desc
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -30,6 +30,18 @@ class RenderedVisual(Base, TimestampMixin, TenantMixin):
     """
 
     __tablename__ = "rendered_visuals"
+    # P0-4B — declare existing DB composites; drop redundant single-col brand_id
+    # index (composite leads with brand_id); declare the differently-named
+    # prompt_fingerprint index explicitly (column index flag dropped below).
+    __table_args__ = (
+        Index("ix_rendered_visuals_brand_id_created_at", "brand_id", desc("created_at")),
+        Index("ix_rendered_visuals_prompt_fp", "prompt_fingerprint"),
+        Index("ix_rendered_visuals_user_created", "user_id", "created_at"),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -48,7 +60,7 @@ class RenderedVisual(Base, TimestampMixin, TenantMixin):
     # Final natural-language prompt we sent the provider. Stored for audit
     # and so the frontend can render a "see what we asked the AI" panel.
     prompt: Mapped[str] = mapped_column(Text)
-    prompt_fingerprint: Mapped[str] = mapped_column(String(64), index=True)
+    prompt_fingerprint: Mapped[str] = mapped_column(String(64))
 
     file_path: Mapped[str] = mapped_column(String(512))
     mime_type: Mapped[str] = mapped_column(String(32), default="image/png")

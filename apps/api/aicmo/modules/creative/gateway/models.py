@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import Integer, String, Text
+from sqlalchemy import ForeignKey, Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -15,6 +15,15 @@ from aicmo.db.base import Base, TenantMixin, TimestampMixin
 
 class CreativeGenerationJob(Base, TimestampMixin, TenantMixin):
     __tablename__ = "creative_generation_job"
+    # P0-4B — declare existing DB (custom-named) brand index; drop the redundant
+    # default-named single-col brand_id index via the override below.
+    __table_args__ = (
+        Index("ix_creative_generation_job_brand", "brand_id"),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)

@@ -37,6 +37,7 @@ from aicmo.modules.context.router import router as context_router
 from aicmo.modules.creative.storage.base import MediaPersistenceUnavailable
 from aicmo.modules.decision_engine.router import router as decision_engine_router
 from aicmo.modules.discovery.router import router as discovery_router
+from aicmo.modules.generation.router import router as generation_router
 from aicmo.modules.insights.router import router as insights_router
 from aicmo.modules.integrations.router import (
     public_router as integrations_public_router,
@@ -174,10 +175,25 @@ async def lifespan(app: FastAPI):
     log.info("api.shutdown")
 
 
+def _docs_urls_for_env(api_env: str) -> dict[str, str | None]:
+    """Interactive-docs + OpenAPI-schema URLs for the running environment.
+
+    Interactive API docs (/docs, /redoc) and the raw OpenAPI schema
+    (/openapi.json) expose the full API surface. Production disables all three
+    (None for each) so they are never served publicly; dev/staging keep them for
+    developer convenience. Passing None to FastAPI unregisters the route entirely
+    — there is no schema route to fetch, not merely a hidden one.
+    """
+    if api_env == "production":
+        return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    return {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}
+
+
 app = FastAPI(
     title="AI-CMO API",
     version="0.0.0",
     lifespan=lifespan,
+    **_docs_urls_for_env(settings.api_env),
 )
 
 app.add_middleware(
@@ -279,6 +295,8 @@ app.include_router(trends_router, prefix="/api/v1")
 # /content/folders + /content/search aren't captured as /content/{content_id}.
 app.include_router(content_ops_router, prefix="/api/v1")
 app.include_router(content_router, prefix="/api/v1")
+# P0-2A — generic async generation job status (GET /api/v1/jobs/{id}).
+app.include_router(generation_router, prefix="/api/v1")
 app.include_router(ads_router, prefix="/api/v1")
 app.include_router(visuals_router, prefix="/api/v1")
 app.include_router(campaigns_router, prefix="/api/v1")
@@ -391,6 +409,13 @@ from aicmo.modules.growth.router import router as growth_router  # noqa: E402
 
 app.include_router(growth_router, prefix="/api/v1")
 app.include_router(design_router, prefix="/api/v1")
+
+# P0-4B — single authoritative model registration. Importing the registry
+# registers EVERY ORM model on Base.metadata exactly once (the same list
+# alembic/env.py uses), so runtime and migration metadata can never diverge.
+# The scattered explicit model imports below are now redundant but harmless
+# (imports are idempotent).
+import aicmo.db.registry  # noqa: E402, F401
 
 # Phase 2 — read-only conversational agent. Importing the router also registers
 # the agent_conversations / agent_messages ORM models on Base.metadata. The

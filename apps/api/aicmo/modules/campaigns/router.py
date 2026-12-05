@@ -1,35 +1,95 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aicmo.db.session import get_db
 from aicmo.modules.campaigns import service
+from aicmo.modules.campaigns.generation_executor import CAMPAIGN_JOB_KIND
 from aicmo.modules.campaigns.schemas import (
     CampaignPlanList,
     CampaignPlanResponse,
     GenerateCampaignRequest,
     UpdateCampaignRequest,
 )
+from aicmo.modules.generation import service as generation_service
+from aicmo.modules.generation.schemas import GenerationJobResponse
+from aicmo.queue.deps import get_arq_pool
+from aicmo.queue.enqueue import enqueue_tenant_job
 from aicmo.tenancy.context import TenantContext
 from aicmo.tenancy.dependencies import require_permission
 
 router = APIRouter(prefix="/campaigns", tags=["campaigns"])
 
+_QUEUE_UNAVAILABLE = "Campaign generation is temporarily unavailable. Please try again shortly."
+
 
 @router.post(
     "/generate",
-    response_model=CampaignPlanResponse,
-    status_code=status.HTTP_201_CREATED,
+    response_model=GenerationJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def generate_campaign(
     payload: GenerateCampaignRequest,
+    request: Request,
     session: AsyncSession = Depends(get_db),
     tenant: TenantContext = Depends(require_permission("campaign.create")),
-) -> CampaignPlanResponse:
-    return await service.generate(session, tenant=tenant, payload=payload)
+    pool: Any = Depends(get_arq_pool),
+) -> GenerationJobResponse:
+    """P0-2D — enqueue campaign-plan generation on the ARQ worker; return a job id.
+
+    The single LLM call runs in the worker (never in this request, never a
+    synchronous or in-process fallback). The client polls GET /api/v1/jobs/{id}
+    and, once completed, fetches the plan via GET /api/v1/campaigns/{result_content_id}
+    (which rebuilds its per-day share URLs). The synchronous ``service.generate``
+    is retained for internal callers (bundles).
+    """
+    # 1. Authorize + validate input + RBAC-scoped ownership + usage quota — all
+    #    BEFORE enqueuing, so a bad/over-quota request fails fast with its usual
+    #    4xx instead of a queued job that can't succeed.
+    await service.validate_generation_request(session, tenant=tenant, payload=payload)
+
+    # 2. Queue unavailable → fail EXPLICITLY (503). Never fall back to synchronous
+    #    generation, and never create a job we can't process.
+    if pool is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
+        )
+
+    # 3. Idempotency: a client-supplied key dedups accidental double-submits at
+    #    the DB (source of truth) — the same active job is reused, so no duplicate
+    #    plan or charge.
+    idempotency_key = (request.headers.get("X-Idempotency-Key") or "").strip() or None
+    job, reused = await generation_service.create_job(
+        session,
+        tenant=tenant,
+        kind=CAMPAIGN_JOB_KIND,
+        request_payload=payload.model_dump(mode="json"),
+        idempotency_key=idempotency_key,
+    )
+    await session.commit()
+
+    if not reused:
+        enqueued = await enqueue_tenant_job(
+            pool,
+            "run_generation_job",
+            str(job.id),
+            tenant=tenant,
+            _job_id=f"gen:{job.id}",
+        )
+        if enqueued is None:
+            # Could not hand off to the worker — compensate so the job is never
+            # left orphaned in 'queued', then report unavailability.
+            await generation_service.mark_enqueue_failed(session, job_id=job.id)
+            await session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
+            )
+
+    return GenerationJobResponse.model_validate(job)
 
 
 @router.get("", response_model=CampaignPlanList)
