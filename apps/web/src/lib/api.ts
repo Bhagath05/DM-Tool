@@ -943,6 +943,87 @@ export interface ImageRenderStatus {
   detail?: string;
 }
 
+/** P0-5C.3 — an evidence reference behind a recommendation (authoritative). */
+export interface DataSourceRef {
+  key: string;
+  label: string;
+  value: string;
+}
+
+/** P0-5C.3 — typed reference to the produced asset the recommendation is about. */
+export interface CreativeResultRef {
+  kind: string;
+  id: string;
+}
+
+export interface CreativeVariantView {
+  result_ref: CreativeResultRef;
+  variant_key: string;
+}
+
+/** P0-5E.4A — one server-enumerated, selectable variant for the comparison UI.
+ *  The ENTIRE set is derived server-side from the asset's own output (the same
+ *  allowlist selection validates against). The frontend never constructs keys,
+ *  never infers variants, and never fabricates previews — `variant_key` is the
+ *  exact key the selection endpoint accepts; `label` is deterministic server
+ *  metadata; `preview` is safe user-facing copy or null when none is available. */
+export interface SelectableVariantView {
+  variant_key: string;
+  label: string;
+  preview: string | null;
+}
+
+/** P0-5C.3 — the persisted creative recommendation contract (read-only).
+ *  Deferred fields are null/empty from the API — never fabricated. */
+export interface CreativeRecommendationView {
+  id: string;
+  generation_job_id: string;
+  result_ref: CreativeResultRef;
+  advisor_recommendation_id: string;
+  verdict: "OK";
+  recommendation: string | null;
+  reason: string | null;
+  next_action: null;
+  confidence: number | null;
+  evidence: DataSourceRef[];
+  confidence_reason: string | null;
+  evidence_source: string | null;
+  assumptions: string[];
+  limitations: string[];
+  expected_result: string | null;
+  business_impact_category: string | null;
+  impact_metric: string | null;
+  impact_horizon: string | null;
+  impact_basis: string | null;
+  recommended_variant: CreativeVariantView | null;
+  selected_variant: CreativeVariantView | null;
+  alternatives: CreativeVariantView[];
+  /** P0-5E.4A — the FULL server-enumerated selectable set (authoritative asset
+   *  output). Optional for backward-compat with pre-4A snapshots; the frontend
+   *  treats a missing/empty value as "no selectable variants". */
+  selectable_variants?: SelectableVariantView[];
+  human_approval_required: boolean;
+  approval_status: "not_required" | "pending" | "approved" | "rejected";
+  approval_reference: string | null;
+  status: string;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type RecommendationReadState =
+  | "available"
+  | "generation_pending"
+  | "generation_failed"
+  | "not_generated";
+
+/** P0-5C.3 — the availability envelope from GET /jobs/{id}/recommendation. */
+export interface CreativeRecommendationReadResponse {
+  available: boolean;
+  state: RecommendationReadState;
+  recommendation: CreativeRecommendationView | null;
+}
+
 export interface GenerationJob {
   id: string;
   kind: string;
@@ -956,6 +1037,9 @@ export interface GenerationJob {
   updated_at: string;
   started_at: string | null;
   finished_at: string | null;
+  /** P0-5C.3 — optional embedded recommendation snapshot (convenience only;
+   *  the dedicated GET /jobs/{id}/recommendation is authoritative). */
+  recommendation?: CreativeRecommendationView | null;
 }
 
 export interface ContentSearchParams {
@@ -3045,6 +3129,77 @@ export interface ApprovalListResponse {
   items: ApprovalView[];
 }
 
+// --- Notification settings (P0-6A / P0-6A.1) -------------------------------
+export type NotificationChannel = "email" | "slack" | "sms";
+export type NotificationCategory =
+  | "weekly_digest"
+  | "winner_alert"
+  | "campaign_alert"
+  | "billing_alert"
+  | "security_alert"
+  | "system_alert";
+export type NotificationChannelDeliveryStatus = "placeholder" | "available";
+export type NotificationPreferenceSource = "user" | "admin" | "system";
+
+export interface NotificationChannelDescriptor {
+  id: NotificationChannel;
+  display_name: string;
+  description: string;
+  delivery_status: NotificationChannelDeliveryStatus;
+  pending_reason: string | null;
+}
+export interface NotificationCategoryDescriptor {
+  id: NotificationCategory;
+  display_name: string;
+  description: string;
+  default_channels: NotificationChannel[];
+  locked_channels: NotificationChannel[];
+}
+export interface NotificationCatalog {
+  categories: NotificationCategoryDescriptor[];
+  channels: NotificationChannelDescriptor[];
+}
+export interface PreferenceCell {
+  category: NotificationCategory;
+  channel: NotificationChannel;
+  enabled: boolean;
+  source: NotificationPreferenceSource;
+  locked: boolean;
+  updated_at: string | null;
+}
+export interface PreferenceMatrix {
+  cells: PreferenceCell[];
+}
+/** Only `enabled` is client-settable; source/locked are server-controlled. */
+export interface NotificationPreferenceUpdate {
+  category: NotificationCategory;
+  channel: NotificationChannel;
+  enabled: boolean;
+}
+export type NotificationDeliveryStatus =
+  | "queued"
+  | "sent"
+  | "failed"
+  | "suppressed"
+  | "skipped";
+export interface NotificationDeliveryView {
+  id: string;
+  category: string;
+  channel: string;
+  status: NotificationDeliveryStatus;
+  recipient: string | null;
+  subject: string | null;
+  attempts: number;
+  created_at: string;
+  sent_at: string | null;
+}
+export interface NotificationDeliveryList {
+  items: NotificationDeliveryView[];
+}
+export interface WeeklyBriefState {
+  paused: boolean;
+}
+
 // --- Marketing Brain agent (Phase 2–4B conversational runtime) -------------
 export type AgentEvidenceStatus = "ok" | "INSUFFICIENT_EVIDENCE";
 
@@ -3216,6 +3371,31 @@ export interface AgentMessage {
 
 export const api = {
   health: () => request<HealthResponse>("/health"),
+  /** P0-5C.3 — generation jobs. */
+  jobs: {
+    /** Authoritative, READ-ONLY recommendation read for a generation job.
+     *  Returns an availability envelope (never triggers a build/provider). */
+    getRecommendation: (jobId: string) =>
+      request<CreativeRecommendationReadResponse>(
+        `/api/v1/jobs/${jobId}/recommendation`,
+      ),
+    /** P0-5E.2 — select a server-enumerated variant for this job's recommendation.
+     *  The server validates `variantKey` against its own asset-derived allowlist;
+     *  actor/ownership/timestamp are server-derived. Returns the authoritative view. */
+    selectVariant: (jobId: string, variantKey: string) =>
+      request<CreativeRecommendationView>(
+        `/api/v1/jobs/${jobId}/recommendation/selection`,
+        { method: "PUT", body: JSON.stringify({ variant_key: variantKey }) },
+      ),
+    /** P0-5E.3 — request human approval for the PERSISTED selected variant. The
+     *  client sends NO action fields: the backend derives the variant + exact-action
+     *  fingerprint from authoritative records. Returns the created/active approval. */
+    requestApproval: (jobId: string) =>
+      request<ApprovalView>(
+        `/api/v1/jobs/${jobId}/recommendation/approval-request`,
+        { method: "POST", body: JSON.stringify({}) },
+      ),
+  },
   /**
    * First-party authentication. The session is an HttpOnly cookie set by the
    * backend on signin; the browser sends it automatically (credentials:
@@ -3721,7 +3901,12 @@ export const api = {
      *  (no duplicate generation). `onStatus` drives a progress indicator. */
     generateAndAwait: async (
       payload: GenerateContentPayload,
-      opts?: { onStatus?: (status: GenerationJobStatus) => void },
+      opts?: {
+        onStatus?: (status: GenerationJobStatus) => void;
+        /** P0-5D — receive the terminal job (its id drives the recommendation
+         *  read). Optional + non-breaking; the asset is still the return value. */
+        onJob?: (job: GenerationJob) => void;
+      },
     ): Promise<GeneratedContent> => {
       const idempotencyKey =
         globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
@@ -3745,6 +3930,7 @@ export const api = {
         current = await request<GenerationJob>(`/api/v1/jobs/${job.id}`);
         opts?.onStatus?.(current.status);
       }
+      opts?.onJob?.(current);
       if (current.status !== "completed" || !current.result_content_id) {
         throw new ApiError(
           current.error_message || "Generation failed. Please try again.",
@@ -4069,6 +4255,28 @@ export const api = {
         method: "POST",
         body: JSON.stringify({}),
       }),
+  },
+  notifications: {
+    /**
+     * Notification settings (P0-6A / P0-6A.1): the authoritative server-side
+     * preference matrix, the proactive weekly-brief pause/resume, and the user's
+     * own delivery history. Tenant + user are resolved server-side; a user only
+     * ever reads/writes their own rows.
+     */
+    catalog: () => request<NotificationCatalog>("/api/v1/notifications/catalog"),
+    getPreferences: () => request<PreferenceMatrix>("/api/v1/notifications/preferences"),
+    updatePreferences: (updates: NotificationPreferenceUpdate[]) =>
+      request<PreferenceMatrix>("/api/v1/notifications/preferences", {
+        method: "PUT",
+        body: JSON.stringify({ updates }),
+      }),
+    deliveries: (limit = 50) =>
+      request<NotificationDeliveryList>(`/api/v1/notifications/deliveries?limit=${limit}`),
+    weeklyBriefState: () => request<WeeklyBriefState>("/api/v1/notifications/weekly-brief"),
+    pauseWeeklyBrief: () =>
+      request<WeeklyBriefState>("/api/v1/notifications/weekly-brief/pause", { method: "POST", body: "{}" }),
+    resumeWeeklyBrief: () =>
+      request<WeeklyBriefState>("/api/v1/notifications/weekly-brief/resume", { method: "POST", body: "{}" }),
   },
   system: {
     /** Storage capability — whether durable object storage is configured. */

@@ -57,19 +57,21 @@ def test_exactly_three_channels() -> None:
     assert ids == ["email", "slack", "sms"]
 
 
-def test_every_channel_is_placeholder_in_phase_10_2b() -> None:
-    """Phase 10.2b ships preferences without delivery. The UI relies on
-    this flag to surface honest 'coming soon' affordances. When a
-    dispatcher ships in a later phase this test changes to allow
-    'available' for that specific channel — flagging the canary."""
+def test_channel_delivery_status_matches_shipped_dispatchers() -> None:
+    """P0-6A shipped the EMAIL dispatcher, so email is 'available' (and carries
+    no 'coming soon' copy); slack/sms have no dispatcher yet, so they remain
+    'placeholder' with honest pending_reason copy. This is the canary the
+    previous phase flagged — it fires exactly when a dispatcher ships."""
+    expected = {"email": "available", "slack": "placeholder", "sms": "placeholder"}
     for ch in catalog.get_catalog().channels:
-        assert ch.delivery_status == "placeholder", (
-            f"{ch.id} reports delivery_status={ch.delivery_status} — "
-            "did the dispatcher ship?"
+        assert ch.delivery_status == expected[ch.id], (
+            f"{ch.id} reports delivery_status={ch.delivery_status}, expected "
+            f"{expected[ch.id]} — update the catalog/canary when a dispatcher ships."
         )
-        assert ch.pending_reason, (
-            f"{ch.id} is a placeholder but has no pending_reason copy"
-        )
+        if ch.delivery_status == "placeholder":
+            assert ch.pending_reason, f"{ch.id} is a placeholder but has no pending_reason copy"
+        else:
+            assert ch.pending_reason is None, f"{ch.id} is available but still has pending_reason copy"
 
 
 # ---------------------------------------------------------------------
