@@ -10,9 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from aicmo.modules.marketing_analytics.schemas import AdvisorAnalyticsSignal
 
-RecommendationStatus = Literal[
-    "not_started", "in_progress", "completed", "skipped"
-]
+RecommendationStatus = Literal["not_started", "in_progress", "completed", "skipped"]
 
 RecordType = Literal[
     "recommendation_created",

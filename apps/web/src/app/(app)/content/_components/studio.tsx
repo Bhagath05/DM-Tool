@@ -21,6 +21,8 @@ import { AiRecommends, type RecommendedBrief } from "@/components/ai-recommends"
 
 import { GeneratorForm, type FormState } from "./generator-form";
 import { RecentList } from "./recent-list";
+import { CreativeRecommendationPanel } from "@/components/creative-recommendation-panel";
+
 import { ResultCard } from "./result-card";
 
 type ProfileState =
@@ -43,6 +45,9 @@ export function Studio() {
   });
   const [form, setForm] = useState<FormState>(DEFAULTS);
   const [result, setResult] = useState<GeneratedContent | null>(null);
+  // P0-5D — the generation job behind the current result (drives its AI
+  // recommendation read). Null for recent/selected items (no job context).
+  const [jobId, setJobId] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [recent, setRecent] = useState<GeneratedContent[]>([]);
@@ -134,6 +139,7 @@ export function Studio() {
     async (overrideType?: ContentType) => {
       setError(null);
       setGenerating(true);
+      setJobId(null);
       const payload: GenerateContentPayload = {
         content_type: overrideType ?? form.content_type,
         platform: form.platform,
@@ -144,7 +150,9 @@ export function Studio() {
       try {
         // P0-2A — generation now runs on the worker: submit → poll → fetch.
         // The `generating` spinner covers the full async duration.
-        const out = await api.content.generateAndAwait(payload);
+        const out = await api.content.generateAndAwait(payload, {
+          onJob: (j) => setJobId(j.id),
+        });
         setResult(out);
         loadRecent();
       } catch (e) {
@@ -162,6 +170,8 @@ export function Studio() {
 
   const onSelectRecent = (item: GeneratedContent) => {
     setResult(item);
+    setJobId(null); // a recent item has no job context → no recommendation read
+
     setForm({
       content_type: item.content_type,
       platform: item.platform,
@@ -285,13 +295,18 @@ export function Studio() {
         )}
 
         {result && (
-          <ResultCard
-            item={result}
-            regenerating={generating}
-            onRegenerate={() => onGenerate(result.content_type)}
-            onToggleSaved={() => onToggleSaved(result.id, result.is_saved)}
-            onDelete={() => onDelete(result.id)}
-          />
+          <>
+            <ResultCard
+              item={result}
+              regenerating={generating}
+              onRegenerate={() => onGenerate(result.content_type)}
+              onToggleSaved={() => onToggleSaved(result.id, result.is_saved)}
+              onDelete={() => onDelete(result.id)}
+            />
+            {/* P0-5D — the persisted AI recommendation for this generation.
+                Read-only; renders nothing when there is no job context. */}
+            <CreativeRecommendationPanel jobId={jobId} />
+          </>
         )}
       </div>
 

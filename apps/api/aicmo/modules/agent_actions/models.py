@@ -14,7 +14,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -36,6 +36,18 @@ class AgentActionApproval(Base, TenantMixin, TimestampMixin):
         Index("ix_agent_action_brand_status", "brand_id", "status"),
         Index("ix_agent_action_fingerprint", "action_fingerprint"),
         Index("ix_agent_action_expires", "expires_at"),
+        # P0-5E.3 (G2) — dedup ACTIVE creative-variant proposals by exact action
+        # (fingerprint). Partial + tool-scoped so it NEVER affects any other
+        # consequential tool's proposals; terminal rows don't block a new one.
+        Index(
+            "uq_agent_action_creative_active_fp",
+            "action_fingerprint",
+            unique=True,
+            postgresql_where=text(
+                "tool_name = 'publish_creative_variant' "
+                "AND status IN ('pending', 'approved')"
+            ),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
