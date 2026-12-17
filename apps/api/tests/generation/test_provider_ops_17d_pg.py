@@ -317,6 +317,7 @@ async def rls_probe(monkeypatch):
     bypasses RLS). Validates authorized per-org context scoping. Torn down after.
     """
     import os
+    import re
 
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -344,7 +345,16 @@ async def rls_probe(monkeypatch):
         await s.execute(text("INSERT INTO _rls_probe VALUES (:i,:o)"), {"i": uuid.uuid4(), "o": org_b})
         await s.commit()
 
-    ns_dsn = os.environ["TEST_DATABASE_URL"].replace("aicmo:aicmo@", "rlsprobe:rlsprobe@")
+    # Connect as the NON-SUPERUSER probe role so RLS is actually enforced. The base
+    # DSN may embed the password (local: aicmo:aicmo@host) OR omit it and rely on
+    # PGPASSWORD (CI: aicmo@host). Rewrite the whole userinfo so the probe always
+    # authenticates as rlsprobe (with its own inline password, which takes
+    # precedence over any PGPASSWORD). A naive ".replace('aicmo:aicmo@', …)" silently
+    # no-ops on a password-less DSN, connecting as the owning superuser — which
+    # BYPASSES RLS and makes this probe a false pass/fail.
+    ns_dsn = re.sub(
+        r"://[^/@]+@", "://rlsprobe:rlsprobe@", os.environ["TEST_DATABASE_URL"], count=1
+    )
     engine = create_async_engine(ns_dsn)
     ns_session = async_sessionmaker(bind=engine, expire_on_commit=False)
     try:

@@ -56,11 +56,14 @@ _RESULT_KIND_BY_JOB_KIND = {
     "campaign": "campaign",
     "strategy": "strategy",
 }
-_OWNERSHIP_TABLE = {
-    "content": "generated_content",
-    "ad": "generated_ads",
-    "visual": "generated_visuals",
-    "campaign": "campaign_plans",
+# Per-kind ownership probes as fully static SQL statements (no runtime string
+# interpolation into SQL — the table name is a compile-time literal, values are
+# bound parameters). Keyed by the fixed set of brand-scoped produced kinds.
+_OWNERSHIP_SQL = {
+    "content": text("SELECT 1 FROM generated_content WHERE id = :rid AND brand_id = :bid"),
+    "ad": text("SELECT 1 FROM generated_ads WHERE id = :rid AND brand_id = :bid"),
+    "visual": text("SELECT 1 FROM generated_visuals WHERE id = :rid AND brand_id = :bid"),
+    "campaign": text("SELECT 1 FROM campaign_plans WHERE id = :rid AND brand_id = :bid"),
 }
 
 # Failure / outcome categories (structured; no sensitive data).
@@ -94,14 +97,10 @@ async def _result_owned_by_brand(
     """Defense-in-depth: confirm the produced row belongs to the tenant brand.
     Only the four brand-scoped produced tables are row-checked; other kinds rely
     on the (already tenant-verified) GenerationJob authority."""
-    table = _OWNERSHIP_TABLE.get(kind)
-    if table is None:
+    stmt = _OWNERSHIP_SQL.get(kind)
+    if stmt is None:
         return True
-    row = await session.execute(
-        # `table` comes from the fixed _OWNERSHIP_TABLE allowlist — never caller input.
-        text(f"SELECT 1 FROM {table} WHERE id = :rid AND brand_id = :bid"),
-        {"rid": str(result_id), "bid": str(brand_id)},
-    )
+    row = await session.execute(stmt, {"rid": str(result_id), "bid": str(brand_id)})
     return row.first() is not None
 
 

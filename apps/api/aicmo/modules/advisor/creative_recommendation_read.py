@@ -51,10 +51,13 @@ def _variant(result_ref: ResultRef, key: str | None) -> VariantView | None:
 # The produced tables that carry an `output` JSONB (verified). campaign_plans has
 # no `output` → no selectable variants (documented limitation). `table` is only
 # ever read from this fixed allowlist — never from caller input.
-_OUTPUT_TABLE = {
-    "content": "generated_content",
-    "ad": "generated_ads",
-    "visual": "generated_visuals",
+# Per-kind output loads as fully static SQL statements (table name is a
+# compile-time literal, values are bound parameters — no runtime SQL string
+# construction). Keyed by the fixed set of kinds that persist an output table.
+_OUTPUT_SQL = {
+    "content": text("SELECT output FROM generated_content WHERE id = :rid AND brand_id = :bid"),
+    "ad": text("SELECT output FROM generated_ads WHERE id = :rid AND brand_id = :bid"),
+    "visual": text("SELECT output FROM generated_visuals WHERE id = :rid AND brand_id = :bid"),
 }
 
 
@@ -64,14 +67,11 @@ async def _load_output(
     """Load the authoritative asset `output` JSONB, tenant-scoped by brand. None
     when the kind has no output table (e.g. campaigns) or the row is absent.
     Pure SELECT — no builder, no provider, no mutation."""
-    table = _OUTPUT_TABLE.get(result_kind)
-    if table is None:
+    stmt = _OUTPUT_SQL.get(result_kind)
+    if stmt is None:
         return None
     row = (
-        await session.execute(
-            text(f"SELECT output FROM {table} WHERE id = :rid AND brand_id = :bid"),
-            {"rid": str(result_id), "bid": str(brand_id)},
-        )
+        await session.execute(stmt, {"rid": str(result_id), "bid": str(brand_id)})
     ).first()
     if row is None:
         return None
