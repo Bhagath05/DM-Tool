@@ -5317,7 +5317,87 @@ export const api = {
       byId: (id: string) => request<CreativeBrief>(`/api/v1/creative/briefs/${id}`),
     },
   },
+
+  /**
+   * CS-3 — Creative Model Gateway (image MVP). Drives the existing CS-1 gateway:
+   * capability registry + explainable auto/manual/compare selection. Credentials
+   * never leave the server; the client only ever sends a prompt + model choice.
+   */
+  creativeGateway: {
+    listModels: async (): Promise<GatewayModel[]> => {
+      const items = await request<GatewayModel[]>("/api/v1/creative/gateway/models");
+      return items;
+    },
+    generate: (payload: GatewayGenerateRequest) =>
+      request<GatewayJob>("/api/v1/creative/gateway/generations", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    getJob: (id: string) =>
+      request<GatewayJob>(`/api/v1/creative/gateway/generations/${id}`),
+    history: async (): Promise<GatewayJob[]> => {
+      const res = await request<{ items: GatewayJob[] }>(
+        "/api/v1/creative/gateway/generations",
+      );
+      return res.items;
+    },
+  },
 };
+
+// ---------- CS-3: Creative Model Gateway types ----------
+
+export type GatewayMode = "auto" | "manual" | "compare";
+
+export interface GatewayModel {
+  model_id: string;
+  provider: string;
+  task: string;
+  display_name: string;
+  output_kind: string;
+  available: boolean;
+  verified: boolean;
+  aspect_ratios: string[];
+  resolutions: string[];
+  cost_cents: number | null;
+  cost_unit: string | null;
+  unavailable_reason: string | null;
+}
+
+export interface GatewayGenerateRequest {
+  mode: GatewayMode;
+  task?: "image.generate";
+  prompt: string;
+  model_ids?: string[] | null;
+  aspect_ratio?: string | null;
+  resolution?: string | null;
+}
+
+export interface GatewayModelResult {
+  model_id: string;
+  provider: string;
+  status: string;
+  error: string | null;
+  duration_ms: number | null;
+  cost_cents: number | null;
+  cost_unit: string | null;
+  width: number | null;
+  height: number | null;
+  mime_type: string | null;
+  storage_backend: string | null;
+  storage_key: string | null;
+  image_url: string | null;
+}
+
+export interface GatewayJob {
+  id: string;
+  mode: string;
+  task: string;
+  status: string;
+  explanation: string | null;
+  results: GatewayModelResult[];
+  error_message: string | null;
+  created_at: string | null;
+}
 
 // ---------- Performance Intelligence (Phase 9.1) ----------
 

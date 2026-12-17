@@ -10,6 +10,7 @@
 
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
 import { CreateHub } from "./_components/create-hub";
@@ -120,6 +121,20 @@ export default function StudioPage() {
       />
 
       <ObjectStorageNotice />
+
+      {/* CS-3 — direct entry to the gateway-driven single-image workspace. */}
+      <Link
+        href="/studio/image"
+        className="mb-6 flex items-center justify-between rounded-md border border-[var(--border,#e2e8f0)] p-4 transition-colors hover:border-[var(--primary,#2563eb)]"
+      >
+        <span>
+          <span className="block text-sm font-semibold">Generate a single image</span>
+          <span className="block text-xs text-[var(--muted-foreground,#64748b)]">
+            Describe it, pick a model (or let us choose), and generate — with real cost + provenance.
+          </span>
+        </span>
+        <span aria-hidden className="text-[var(--muted-foreground,#64748b)]">→</span>
+      </Link>
 
       {/* Campaign intake — the PRIMARY flow (P0-6B: single, obvious start). */}
       <Surface className="mb-6 p-4">

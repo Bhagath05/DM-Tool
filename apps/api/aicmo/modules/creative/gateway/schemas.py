@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -43,6 +44,10 @@ class ModelResult(BaseModel):
     mime_type: str | None = None
     storage_backend: str | None = None
     storage_key: str | None = None
+    # Short-lived signed URL for a succeeded result, computed at read time from
+    # the stored (backend, key). None when the result failed or signing is
+    # unavailable. The raw key is never a public URL; this is the only access path.
+    image_url: str | None = None
 
 
 class JobResponse(BaseModel):
@@ -53,3 +58,8 @@ class JobResponse(BaseModel):
     explanation: str | None
     results: list[ModelResult]
     error_message: str | None
+    created_at: datetime | None = None
+
+
+class JobList(BaseModel):
+    items: list[JobResponse]

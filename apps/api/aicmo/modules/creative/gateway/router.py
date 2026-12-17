@@ -8,19 +8,26 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import structlog
+
 from aicmo.config import get_settings
 from aicmo.db.session import get_db
 from aicmo.modules.creative.gateway import service
 from aicmo.modules.creative.gateway.registry import catalog
 from aicmo.modules.creative.gateway.schemas import (
     GenerateRequest,
+    JobList,
     JobResponse,
     ModelResult,
     ModelView,
 )
 from aicmo.modules.creative.gateway.selection import SelectionError
+from aicmo.modules.creative.storage.base import StorageRef
+from aicmo.modules.creative.storage.registry import get_storage_backend
 from aicmo.tenancy.context import TenantContext
 from aicmo.tenancy.dependencies import require_permission
+
+log = structlog.get_logger()
 
 router = APIRouter(prefix="/creative/gateway", tags=["creative-gateway"])
 
@@ -36,15 +43,38 @@ def _require_studio() -> None:
         )
 
 
+def _signed_image_url(row: dict) -> str | None:
+    """Short-lived signed URL for a succeeded result, from the stored
+    (backend, key). Never raises into the response — on any signing problem the
+    caller just shows no preview rather than a 500."""
+    if row.get("status") != "succeeded":
+        return None
+    ref = StorageRef.from_parts(row.get("storage_backend"), row.get("storage_key"))
+    if ref is None:
+        return None
+    try:
+        return get_storage_backend().signed_url(ref)
+    except Exception as exc:  # pragma: no cover - defensive; signing is best-effort
+        log.warning("gateway.signed_url_failed", error=str(exc)[:160])
+        return None
+
+
 def _job_out(job) -> JobResponse:
+    rows = job.results or []
+    results: list[ModelResult] = []
+    for row in rows:
+        result = ModelResult.model_validate(row)
+        result.image_url = _signed_image_url(row)
+        results.append(result)
     return JobResponse(
         id=job.id,
         mode=job.mode,
         task=job.task,
         status=job.status,
         explanation=job.explanation,
-        results=[ModelResult.model_validate(row) for row in (job.results or [])],
+        results=results,
         error_message=job.error_message,
+        created_at=getattr(job, "created_at", None),
     )
 
 
@@ -70,6 +100,17 @@ async def list_models(
         )
         for model in catalog()
     ]
+
+
+@router.get("/generations", response_model=JobList)
+async def list_generations(
+    tenant: Annotated[TenantContext, Depends(_RequireRead)],
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> JobList:
+    """Recent generation history for the active brand (tenant-scoped)."""
+    _require_studio()
+    jobs = await service.list_jobs(session, tenant=tenant, limit=20)
+    return JobList(items=[_job_out(job) for job in jobs])
 
 
 @router.post("/generations", response_model=JobResponse, status_code=status.HTTP_201_CREATED)

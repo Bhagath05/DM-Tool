@@ -190,4 +190,22 @@ async def get_job(
     ).scalar_one_or_none()
 
 
-__all__ = ["SelectionError", "get_job", "run_generation"]
+async def list_jobs(
+    session: AsyncSession, *, tenant: TenantContext, limit: int = 20
+) -> list[CreativeGenerationJob]:
+    """Recent generation jobs for the active brand (most recent first). Strictly
+    tenant-scoped by organization + brand — never leaks another tenant's history."""
+    limit = max(1, min(limit, 100))
+    rows = await session.execute(
+        select(CreativeGenerationJob)
+        .where(
+            CreativeGenerationJob.brand_id == tenant.brand_id,
+            CreativeGenerationJob.organization_id == tenant.organization_id,
+        )
+        .order_by(CreativeGenerationJob.created_at.desc())
+        .limit(limit)
+    )
+    return list(rows.scalars().all())
+
+
+__all__ = ["SelectionError", "get_job", "list_jobs", "run_generation"]
