@@ -206,8 +206,8 @@ class Settings(BaseSettings):
     operations_max_reasoning_tasks: int = Field(default=5, ge=0)
     operations_max_content_tasks: int = Field(default=5, ge=0)
     operations_pipeline_enabled: bool = Field(default=False)
-    operations_decision_cooldown_seconds: int = Field(default=21600)   # 6h
-    operations_learning_cooldown_seconds: int = Field(default=86400)   # 24h
+    operations_decision_cooldown_seconds: int = Field(default=21600)  # 6h
+    operations_learning_cooldown_seconds: int = Field(default=86400)  # 24h
 
     # -----------------------------------------------------------------
     # Creative Platform / Video (Creative Core V0). Ships DARK:
@@ -581,8 +581,7 @@ def validate_production_secrets(settings: "Settings") -> None:
         ):
             if _looks_like_placeholder(value):
                 errors.append(
-                    f"{name} is missing or a placeholder, but BILLING_LIVE_ENABLED "
-                    "is true."
+                    f"{name} is missing or a placeholder, but BILLING_LIVE_ENABLED is true."
                 )
 
     # Video/creative provider secrets required ONLY when video is enabled
@@ -600,19 +599,16 @@ def validate_production_secrets(settings: "Settings") -> None:
             settings.elevenlabs_api_key
         ):
             errors.append("ELEVENLABS_API_KEY is missing, but TTS_DEFAULT_PROVIDER=elevenlabs.")
-        if settings.media_backend in ("s3", "r2") and _looks_like_placeholder(
-            settings.s3_bucket
-        ):
-            errors.append(
-                f"S3_BUCKET is missing, but MEDIA_BACKEND={settings.media_backend}."
-            )
+        if settings.media_backend in ("s3", "r2") and _looks_like_placeholder(settings.s3_bucket):
+            errors.append(f"S3_BUCKET is missing, but MEDIA_BACKEND={settings.media_backend}.")
 
     if errors:
         bullets = "\n  - ".join(errors)
         raise SystemExit(
             "FATAL: production environment has missing or placeholder secrets. "
-            "Refusing to start.\n  - " + bullets +
-            "\n\nSee docs/security/SECRETS.md for the rotation runbook."
+            "Refusing to start.\n  - "
+            + bullets
+            + "\n\nSee docs/security/SECRETS.md for the rotation runbook."
         )
 
 

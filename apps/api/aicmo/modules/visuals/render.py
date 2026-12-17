@@ -379,9 +379,25 @@ async def _render_single_png(
         quality="hd" if quality == "hd" else "standard",
         negative_prompt=negative_prompt,
     )
+    # P0-4F.17C: record this image render in the durable provider-operation
+    # ledger (no-op outside a generation job). A multi-slide job labels each
+    # render distinctly (image / image:<slide>) so they never collide. Local
+    # import avoids an import cycle.
+    from aicmo.modules.generation.provider_ops import record_provider_operation
+
+    op_label = "image" if slide_index is None else f"image:{slide_index}"
     try:
-        result = await provider.render(request)
+        async with record_provider_operation(
+            op_label, provider=provider.name, model=f"{provider.name}:image"
+        ) as _op:
+            result = await provider.render(request)
+            # gpt-image-1 supplies no stable id (None) — handled safely (no-clobber).
+            if _op is not None:
+                _op.provider_reference = result.provider_image_id
     except Exception as e:
+        # A provider failure OR a ledger reconciliation-block both surface here as
+        # an image-render failure (best-effort for ads / strict for visuals),
+        # exactly as before; the ledger row carries the real state for operators.
         log.warning("render.provider_failed", error=str(e))
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

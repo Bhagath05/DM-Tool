@@ -19,16 +19,18 @@ from typing import Any
 
 import structlog
 from fastapi import HTTPException, status
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aicmo.llm.idempotency import generation_operation_scope
 from aicmo.modules.generation.models import (
     STATUS_COMPLETED,
     STATUS_FAILED,
     STATUS_QUEUED,
     STATUS_RUNNING,
     GenerationJob,
+    ProviderOperation,
 )
 from aicmo.tenancy.context import TenantContext
 
@@ -50,6 +52,20 @@ GENERATION_STALE_SWEEP_GRACE_SECONDS = 600
 GENERATION_STALE_SWEEP_SECONDS = (
     GENERATION_JOB_TIMEOUT_SECONDS + GENERATION_STALE_SWEEP_GRACE_SECONDS
 )
+
+# Queue-recovery (P0-4F.17E.1, F-1). A QUEUED job untouched this long is treated
+# as needing a (re-)dispatch: the recovery sweeper re-enqueues it. The dispatch
+# "lease" is a conditional bump of ``updated_at`` (an existing column — no schema
+# change), which both serialises concurrent sweepers and paces re-dispatch
+# (a job is re-leasable only once per grace window = a fixed, bounded backoff,
+# consistent with the existing cron-based maintenance pattern).
+GENERATION_DISPATCH_GRACE_SECONDS = 120
+# A QUEUED job that cannot be dispatched within this window is escalated to FAILED
+# (operator-visible) rather than left orphaned forever — a TIME-bounded cap that
+# avoids a per-job dispatch-attempt counter column (see the report for the
+# additive-column alternative).
+GENERATION_DISPATCH_MAX_AGE_SECONDS = 3600
+GENERATION_DISPATCH_BATCH = 50
 
 
 def _utcnow() -> datetime:
@@ -179,13 +195,27 @@ async def mark_enqueue_failed(session: AsyncSession, *, job_id: uuid.UUID) -> No
 # ---------------------------------------------------------------------
 
 
-async def _mark_failed_isolated(job_id: uuid.UUID, *, category: str, message: str) -> None:
+async def _mark_failed_isolated(
+    job_id: uuid.UUID,
+    *,
+    category: str,
+    message: str,
+    organization_id: uuid.UUID | None = None,
+) -> None:
     """Persist a FAILED status in its OWN transaction so it survives the
-    generation transaction's rollback. Never clobbers a completed job."""
+    generation transaction's rollback. Never clobbers a completed job.
+
+    P0-4F.17D (F-8): runs under the job's AUTHORIZED org RLS context when the
+    caller supplies it (no-op when DB_RLS_ENABLED is off; generation_jobs is not
+    in the RLS policy set, so this is defense-in-depth + forward-compatibility,
+    never a broad bypass)."""
+    from aicmo.db import rls as _rls
     from aicmo.db.session import SessionLocal
 
     try:
         async with SessionLocal() as s:
+            if organization_id is not None:
+                await _rls.set_org_context(s, organization_id=organization_id)
             job = await s.get(GenerationJob, job_id)
             if job is None or job.status == STATUS_COMPLETED:
                 return
@@ -266,7 +296,10 @@ async def execute_job(session: AsyncSession, *, tenant: TenantContext, job_id: u
     executor = _EXECUTORS.get(job.kind)
     if executor is None:
         await _mark_failed_isolated(
-            job_id, category="no_executor", message=f"No executor for kind={job.kind!r}"
+            job_id,
+            category="no_executor",
+            message=f"No executor for kind={job.kind!r}",
+            organization_id=tenant.organization_id,
         )
         return {"status": STATUS_FAILED, "reason": "no_executor"}
 
@@ -289,18 +322,40 @@ async def execute_job(session: AsyncSession, *, tenant: TenantContext, job_id: u
     job_payload = job.request_payload
 
     try:
-        result = await executor(session, tenant, job_payload)
+        # P0-4F.17A/C: bind the job's durable identity for the executor run.
+        # 17A: a stable provider idempotency key (duplicate-request protection,
+        # not exactly-once). 17C: the tenant identity the durable
+        # provider_operations ledger writes at the provider-call boundary, so a
+        # crash in the provider-success→commit window is recoverable WITHOUT
+        # silently re-invoking a paid provider. No-op outside this scope.
+        with generation_operation_scope(
+            str(job_id),
+            organization_id=str(tenant.organization_id),
+            brand_id=str(tenant.brand_id),
+            user_uuid=str(tenant.user_uuid),
+        ):
+            result = await executor(session, tenant, job_payload)
     except TerminalGenerationError as exc:
         # Deterministic, user-facing failure — recording FAILED and returning
         # (no re-raise) means ARQ does NOT retry, so the provider ran exactly
         # once. Partial work is rolled back first, same as the retryable path.
         await session.rollback()
-        await _mark_failed_isolated(job_id, category=type(exc).__name__, message=str(exc))
+        await _mark_failed_isolated(
+            job_id,
+            category=type(exc).__name__,
+            message=str(exc),
+            organization_id=tenant.organization_id,
+        )
         log.warning("generation.job_failed_terminal", job_id=str(job_id), kind=job_kind)
         return {"status": STATUS_FAILED, "reason": "terminal", "category": type(exc).__name__}
     except Exception as exc:
         await session.rollback()  # drop any partial generation
-        await _mark_failed_isolated(job_id, category=type(exc).__name__, message=str(exc))
+        await _mark_failed_isolated(
+            job_id,
+            category=type(exc).__name__,
+            message=str(exc),
+            organization_id=tenant.organization_id,
+        )
         log.warning("generation.job_failed", job_id=str(job_id), kind=job_kind)
         raise  # ARQ applies the bounded retry budget
 
@@ -314,6 +369,12 @@ async def execute_job(session: AsyncSession, *, tenant: TenantContext, job_id: u
     finished = _utcnow()
     job.finished_at = finished
     job.duration_ms = int((finished - started).total_seconds() * 1000)
+    # P0-4F.17E.3: settle the quota reservation atomically with the asset + the
+    # single UsageEvent + completion (no-op when enforcement is off / no
+    # reservation) so committed usage is counted exactly once.
+    from aicmo.modules.billing.reservation import settle_reservation
+
+    await settle_reservation(session, generation_job_id=job_id)
     await session.commit()
     log.info("generation.job_completed", job_id=str(job_id), kind=job.kind)
     return {"status": STATUS_COMPLETED, "content_id": str(result.content_id)}
@@ -337,31 +398,267 @@ async def sweep_abandoned_jobs(session: AsyncSession, *, now: datetime | None = 
     somehow reclaims a just-swept job, ``_claim`` (``status != running``) lets it
     run and complete exactly once — the sweep never blocks or duplicates work.
 
-    System-wide (cross-tenant), like the other maintenance crons. Returns the
+    P0-4F.17D (F-8): runs PER-ORGANIZATION under that org's AUTHORIZED RLS
+    context (``set_org_context``) rather than one unscoped cross-tenant UPDATE —
+    no broad bypass. ``generation_jobs`` is an operational table NOT in the RLS
+    policy set, so enumerating orgs with stale jobs needs no bypass; the per-org
+    context is set for forward-compatibility + isolation consistency. Returns the
     number of jobs swept.
     """
+    from aicmo.db import rls as _rls
+
     at = now or _utcnow()
     cutoff = at - timedelta(seconds=GENERATION_STALE_SWEEP_SECONDS)
-    stmt = (
-        update(GenerationJob)
-        .where(
-            GenerationJob.status == STATUS_RUNNING,
-            GenerationJob.started_at.is_not(None),
-            GenerationJob.started_at <= cutoff,
+    org_ids = (
+        await session.execute(
+            select(GenerationJob.organization_id)
+            .where(
+                GenerationJob.status == STATUS_RUNNING,
+                GenerationJob.started_at.is_not(None),
+                GenerationJob.started_at <= cutoff,
+            )
+            .distinct()
         )
-        .values(
-            status=STATUS_FAILED,
-            error_category="abandoned",
-            error_message=(
-                "Worker did not complete this job in time; marked abandoned "
-                "by the stale-job sweeper."
-            ),
-            finished_at=at,
+    ).scalars().all()
+
+    swept = 0
+    for org_id in org_ids:
+        await _rls.set_org_context(session, organization_id=org_id)
+        res = await session.execute(
+            update(GenerationJob)
+            .where(
+                GenerationJob.organization_id == org_id,
+                GenerationJob.status == STATUS_RUNNING,
+                GenerationJob.started_at.is_not(None),
+                GenerationJob.started_at <= cutoff,
+            )
+            .values(
+                status=STATUS_FAILED,
+                error_category="abandoned",
+                error_message=(
+                    "Worker did not complete this job in time; marked abandoned "
+                    "by the stale-job sweeper."
+                ),
+                finished_at=at,
+            )
+            .returning(GenerationJob.id)
         )
-        .returning(GenerationJob.id)
-    )
-    swept = (await session.execute(stmt)).fetchall()
+        swept += len(res.fetchall())
     await session.commit()
     if swept:
-        log.warning("generation.swept_abandoned_jobs", count=len(swept))
-    return len(swept)
+        log.warning("generation.swept_abandoned_jobs", count=swept)
+    return swept
+
+
+# ---------------------------------------------------------------------
+#  Queue dispatch + recovery (P0-4F.17E.1 — resolves F-1)
+# ---------------------------------------------------------------------
+
+
+async def safe_enqueue(pool, *, job_id: uuid.UUID, tenant: TenantContext) -> bool:
+    """Hand a generation job to the ARQ transport, catching EVERY failure.
+
+    Returns True only on a confirmed enqueue; False on any exception (e.g. a
+    Redis outage) OR a ``None`` return (jobs disabled / no pool / transport-level
+    dedup). The deterministic ``_job_id`` makes a retried enqueue idempotent, so a
+    duplicate message can never double-run the job (the atomic claim + the
+    provider-operation ledger are the final authorities). Callers that get False
+    compensate (fail fast) AND rely on ``recover_orphaned_queued_jobs`` to
+    re-dispatch anything left QUEUED by a crash or a lost Redis message."""
+    from aicmo.queue.enqueue import enqueue_tenant_job
+
+    try:
+        enq = await enqueue_tenant_job(
+            pool, "run_generation_job", str(job_id), tenant=tenant, _job_id=f"gen:{job_id}"
+        )
+    except Exception as e:  # never propagate a transport error to the caller
+        log.warning("generation.enqueue_failed", job_id=str(job_id), error=str(e)[:200])
+        return False
+    if enq is None:
+        log.info("generation.enqueue_unavailable", job_id=str(job_id))
+        return False
+    return True
+
+
+def _tenant_from_job(
+    *,
+    organization_id: uuid.UUID,
+    brand_id: uuid.UUID,
+    user_id: uuid.UUID,
+    member_id: uuid.UUID | None,
+) -> TenantContext:
+    """Reconstruct the job's server-authored tenant scope for a re-dispatch — the
+    SAME identity captured at submit (never client-supplied). Permissions are
+    empty: the submit already authorized the job; the envelope only restores
+    isolation scope (identical to the existing learning-cron re-enqueue pattern)."""
+    return TenantContext(
+        user_id=str(user_id),
+        user_uuid=user_id,
+        organization_id=organization_id,
+        brand_id=brand_id,
+        member_id=member_id or user_id,
+        role_slugs=frozenset(),
+        permissions=frozenset(),
+    )
+
+
+async def recover_orphaned_queued_jobs(
+    session: AsyncSession,
+    *,
+    pool,
+    now: datetime | None = None,
+    batch: int = GENERATION_DISPATCH_BATCH,
+) -> dict[str, int]:
+    """Re-dispatch (or escalate) generation jobs stuck QUEUED with no live queue
+    message — the F-1 recovery path. PostgreSQL is the source of truth; this makes
+    a QUEUED job discoverable and re-dispatchable even when Redis lost its message
+    or the API crashed between the job commit and the enqueue.
+
+    Safety:
+      * BOUNDED batch, per-organization AUTHORIZED RLS context (no broad bypass).
+      * A conditional ``updated_at`` bump is the dispatch LEASE — exactly one
+        sweeper wins per grace window (serialises concurrent sweepers) and paces
+        re-dispatch. Committed BEFORE the Redis call (no txn held open over it).
+      * Re-enqueue is idempotent (deterministic ``_job_id``); the atomic worker
+        claim + the provider-operation ledger prevent any duplicate execution,
+        provider operation, or internal charge.
+      * Provider-operation guard: a QUEUED job that already has ANY provider
+        operation is anomalous (ops are created only during execution) → it is
+        NOT re-dispatched; it is escalated for reconciliation, so recovery can
+        never trigger a second paid provider request.
+      * A job QUEUED past the max-age window is escalated to FAILED
+        (``dispatch_exhausted``) rather than retried forever.
+    """
+    from aicmo.db import rls as _rls
+
+    at = now or _utcnow()
+    lease_cutoff = at - timedelta(seconds=GENERATION_DISPATCH_GRACE_SECONDS)
+    max_age_cutoff = at - timedelta(seconds=GENERATION_DISPATCH_MAX_AGE_SECONDS)
+
+    candidates = (
+        await session.execute(
+            select(
+                GenerationJob.id,
+                GenerationJob.organization_id,
+                GenerationJob.brand_id,
+                GenerationJob.created_by_user_id,
+                GenerationJob.member_id,
+                GenerationJob.created_at,
+            )
+            .where(GenerationJob.status == STATUS_QUEUED, GenerationJob.updated_at <= lease_cutoff)
+            .order_by(GenerationJob.updated_at.asc())
+            .limit(max(1, batch))
+        )
+    ).all()
+
+    stats = {
+        "candidates": len(candidates),
+        "leased": 0,
+        "recovered": 0,
+        "escalated_failed": 0,
+        "blocked_provider_op": 0,
+    }
+
+    for c in candidates:
+        await _rls.set_org_context(session, organization_id=c.organization_id)
+
+        # Escalate a job that has been QUEUED too long (bounded, not forever).
+        if c.created_at <= max_age_cutoff:
+            r = await session.execute(
+                update(GenerationJob)
+                .where(GenerationJob.id == c.id, GenerationJob.status == STATUS_QUEUED)
+                .values(
+                    status=STATUS_FAILED,
+                    error_category="dispatch_exhausted",
+                    error_message="Queued job could not be dispatched within the recovery window.",
+                    finished_at=at,
+                )
+                .returning(GenerationJob.id)
+            )
+            await session.commit()
+            if r.first() is not None:
+                stats["escalated_failed"] += 1
+            continue
+
+        # Provider-operation guard: a QUEUED job should have NO provider op.
+        has_op = await session.scalar(
+            select(ProviderOperation.id).where(ProviderOperation.generation_job_id == c.id).limit(1)
+        )
+        if has_op is not None:
+            r = await session.execute(
+                update(GenerationJob)
+                .where(GenerationJob.id == c.id, GenerationJob.status == STATUS_QUEUED)
+                .values(
+                    status=STATUS_FAILED,
+                    error_category="dispatch_blocked_provider_op",
+                    error_message=(
+                        "Queued job has an existing provider operation; surfaced for "
+                        "reconciliation instead of re-dispatch."
+                    ),
+                    finished_at=at,
+                )
+                .returning(GenerationJob.id)
+            )
+            await session.commit()
+            if r.first() is not None:
+                stats["blocked_provider_op"] += 1
+            continue
+
+        # Atomic dispatch lease — only one sweeper wins per grace window.
+        r = await session.execute(
+            update(GenerationJob)
+            .where(
+                GenerationJob.id == c.id,
+                GenerationJob.status == STATUS_QUEUED,
+                GenerationJob.updated_at <= lease_cutoff,
+            )
+            .values(updated_at=at)
+            .returning(GenerationJob.id)
+        )
+        won = r.first() is not None
+        await session.commit()  # release the row BEFORE the (slow) Redis call
+        if not won:
+            continue  # a concurrent sweeper won, or the job changed state
+        stats["leased"] += 1
+
+        tenant = _tenant_from_job(
+            organization_id=c.organization_id,
+            brand_id=c.brand_id,
+            user_id=c.created_by_user_id,
+            member_id=c.member_id,
+        )
+        if await safe_enqueue(pool, job_id=c.id, tenant=tenant):
+            stats["recovered"] += 1
+
+    if stats["leased"] or stats["escalated_failed"] or stats["blocked_provider_op"]:
+        log.warning("generation.queue_recovery", **stats)
+    return stats
+
+
+async def queue_recovery_summary(
+    session: AsyncSession, *, organization_id: uuid.UUID | None = None, now: datetime | None = None
+) -> dict[str, int]:
+    """Read-only queue-recovery observability (tenant-scoped when an org is given,
+    else system-wide for a trusted operator). Counts only — no payloads."""
+    at = now or _utcnow()
+    lease_cutoff = at - timedelta(seconds=GENERATION_DISPATCH_GRACE_SECONDS)
+    max_age_cutoff = at - timedelta(seconds=GENERATION_DISPATCH_MAX_AGE_SECONDS)
+    base = [GenerationJob.status == STATUS_QUEUED]
+    if organization_id is not None:
+        base.append(GenerationJob.organization_id == organization_id)
+
+    async def _count(*extra) -> int:
+        return int(
+            (await session.execute(select(func.count()).select_from(GenerationJob).where(*base, *extra))).scalar_one()
+        )
+
+    queued_total = await _count()
+    eligible = await _count(GenerationJob.updated_at <= lease_cutoff, GenerationJob.created_at > max_age_cutoff)
+    waiting_backoff = await _count(GenerationJob.updated_at > lease_cutoff)
+    escalatable = await _count(GenerationJob.created_at <= max_age_cutoff)
+    return {
+        "queued_total": queued_total,
+        "eligible_for_dispatch": eligible,
+        "waiting_backoff": waiting_backoff,
+        "escalatable": escalatable,
+    }

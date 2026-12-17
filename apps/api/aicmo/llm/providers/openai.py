@@ -35,6 +35,7 @@ from openai import NOT_GIVEN, AsyncOpenAI
 from pydantic import BaseModel
 
 from aicmo.config import get_settings
+from aicmo.llm.idempotency import provider_idempotency_key
 from aicmo.llm.providers.base import LLMMessage, LLMProvider, LLMResult, LLMUsage
 from aicmo.llm.reliability import LLM_MAX_RETRIES, LLM_REQUEST_TIMEOUT_SECONDS
 
@@ -193,6 +194,17 @@ class OpenAIProvider(LLMProvider):
         # free-form object (e.g. a tool-call `arguments` map) uses strict=false,
         # which OpenAI accepts. Either way the parsed result is validated against
         # the Pydantic model below — we never return unvalidated output.
+        #
+        # P0-4F.17A: inside a generation-job scope, send OpenAI's OFFICIAL
+        # `Idempotency-Key` header with a key STABLE across retries/restarts
+        # (derived from the durable job id). On an ARQ re-run OpenAI returns the
+        # original result instead of generating + charging again (within the
+        # key-retention window). Outside a job scope the key is None and the
+        # header is omitted — behaviour is unchanged for synchronous callers.
+        idempotency_key = provider_idempotency_key("llm")
+        extra_headers: dict[str, str] | None = None
+        if idempotency_key:
+            extra_headers = {"Idempotency-Key": idempotency_key}
         resp = await self._client.chat.completions.create(
             model=model,
             messages=openai_messages,  # type: ignore[arg-type]
@@ -208,6 +220,7 @@ class OpenAIProvider(LLMProvider):
                     "strict": strict_ok,
                 },
             },
+            extra_headers=extra_headers,
         )
 
         choice = resp.choices[0]
@@ -242,4 +255,5 @@ class OpenAIProvider(LLMProvider):
                 input_tokens=(usage.prompt_tokens if usage else 0) or 0,
                 output_tokens=(usage.completion_tokens if usage else 0) or 0,
             ),
+            provider_reference=getattr(resp, "id", None),
         )

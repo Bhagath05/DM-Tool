@@ -51,6 +51,7 @@ import aicmo.modules.visuals.render_models  # noqa: F401
 
 # --- intelligence / agent / belief ---
 import aicmo.modules.advisor.connectors_models  # noqa: F401 (was missing from env.py)
+import aicmo.modules.advisor.creative_recommendation_models  # noqa: F401 (P0-5C.1)
 import aicmo.modules.advisor.models  # noqa: F401
 import aicmo.modules.agent.models  # noqa: F401 (was missing from env.py)
 import aicmo.modules.agent_actions.models  # noqa: F401 (was missing from env.py)

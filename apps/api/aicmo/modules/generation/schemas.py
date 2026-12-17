@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from aicmo.modules.advisor.creative_recommendation_schemas import CreativeRecommendationView
+
 GenerationJobStatus = Literal["queued", "running", "completed", "failed"]
 
 
@@ -35,3 +37,7 @@ class GenerationJobResponse(BaseModel):
     updated_at: datetime
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    # P0-5C.3 — optional embedded recommendation snapshot (nullable, additive).
+    # Old clients ignore it; the dedicated GET /jobs/{id}/recommendation is the
+    # authoritative source of truth. Populated only by the single-job read.
+    recommendation: CreativeRecommendationView | None = None

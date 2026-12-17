@@ -133,19 +133,66 @@ async def record_metered(
     metadata: dict | None = None,
 ) -> None:
     """Emit a usage_event via the existing single write path. Best-effort:
-    a metering failure never blocks the user's generation."""
+    a metering failure never blocks the user's generation.
+
+    P0-4F.17E.2 (F-3): the write runs inside a SAVEPOINT (``begin_nested``) so a
+    metering DB failure rolls back ONLY the nested transaction, leaving the outer
+    generation transaction usable — the asset + job completion still commit. A
+    SAVEPOINT cannot restore a DEAD CONNECTION; a connection-level failure leaves
+    the outer transaction unusable and the generation fails/retries (never faked
+    as success) — see the 17E.2 report. On success the usage_event remains atomic
+    with the outer transaction (committed with the asset)."""
+    # P0-4F.17C: correlate the charge to the generation job that produced it
+    # (when metering runs inside a generation scope; None otherwise).
+    from aicmo.llm.idempotency import current_generation_job_id
+
+    job_id_str = current_generation_job_id()
+    generation_job_id = uuid.UUID(job_id_str) if job_id_str else None
     try:
-        await service.record_usage(
-            session,
-            organization_id=organization_id,
+        async with session.begin_nested():  # SAVEPOINT — isolates a metering fault
+            await service.record_usage(
+                session,
+                organization_id=organization_id,
+                kind=kind,
+                quantity=quantity,
+                user_id=user_id,
+                brand_id=brand_id,
+                metadata=metadata or {},
+                generation_job_id=generation_job_id,
+            )
+    except Exception as e:  # metering is best-effort, never blocks generation
+        # Log the CATEGORY + exception class only — NEVER str(e), which can carry
+        # SQL parameters / customer data. The SAVEPOINT has already rolled back the
+        # failed write, so the outer transaction is usable again (except on a dead
+        # connection, which no SAVEPOINT can restore).
+        log.warning(
+            "billing.record_usage_failed",
             kind=kind,
-            quantity=quantity,
-            user_id=user_id,
-            brand_id=brand_id,
-            metadata=metadata or {},
+            category=_metering_error_category(e),
+            error_type=type(e).__name__,
         )
-    except Exception as e:  # noqa: BLE001
-        log.warning("billing.record_usage_failed", kind=kind, error=str(e))
+
+
+def _metering_error_category(exc: BaseException) -> str:
+    """Classify a metering failure for observability WITHOUT exposing any SQL
+    parameters, credentials, prompts or customer data (type/shape only)."""
+    from sqlalchemy.exc import DataError, IntegrityError, OperationalError
+
+    if isinstance(exc, IntegrityError):
+        return "constraint"
+    if isinstance(exc, DataError):
+        return "invalid_data"
+    # A dead/invalidated connection cannot be restored by a SAVEPOINT.
+    if getattr(exc, "connection_invalidated", False):
+        return "connection"
+    if isinstance(exc, OperationalError):
+        return "operational"  # connection or timeout (not safely distinguishable)
+    name = type(exc).__name__.lower()
+    if "timeout" in name:
+        return "timeout"
+    if "connection" in name or "connect" in name:
+        return "connection"
+    return "error"
 
 
 # ---------------------------------------------------------------------

@@ -37,6 +37,7 @@ from aicmo.modules.context.router import router as context_router
 from aicmo.modules.creative.storage.base import MediaPersistenceUnavailable
 from aicmo.modules.decision_engine.router import router as decision_engine_router
 from aicmo.modules.discovery.router import router as discovery_router
+from aicmo.modules.generation.router import ops_router as generation_ops_router
 from aicmo.modules.generation.router import router as generation_router
 from aicmo.modules.insights.router import router as insights_router
 from aicmo.modules.integrations.router import (
@@ -297,6 +298,8 @@ app.include_router(content_ops_router, prefix="/api/v1")
 app.include_router(content_router, prefix="/api/v1")
 # P0-2A — generic async generation job status (GET /api/v1/jobs/{id}).
 app.include_router(generation_router, prefix="/api/v1")
+# P0-4F.17D — read-only operator reconciliation (GET /api/v1/provider-operations/…).
+app.include_router(generation_ops_router, prefix="/api/v1")
 app.include_router(ads_router, prefix="/api/v1")
 app.include_router(visuals_router, prefix="/api/v1")
 app.include_router(campaigns_router, prefix="/api/v1")

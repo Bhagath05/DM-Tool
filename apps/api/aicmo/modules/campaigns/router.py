@@ -18,7 +18,6 @@ from aicmo.modules.campaigns.schemas import (
 from aicmo.modules.generation import service as generation_service
 from aicmo.modules.generation.schemas import GenerationJobResponse
 from aicmo.queue.deps import get_arq_pool
-from aicmo.queue.enqueue import enqueue_tenant_job
 from aicmo.tenancy.context import TenantContext
 from aicmo.tenancy.dependencies import require_permission
 
@@ -63,7 +62,10 @@ async def generate_campaign(
     #    the DB (source of truth) — the same active job is reused, so no duplicate
     #    plan or charge.
     idempotency_key = (request.headers.get("X-Idempotency-Key") or "").strip() or None
-    job, reused = await generation_service.create_job(
+    # P0-4F.17E.3: atomic quota reservation + job creation (F-4).
+    from aicmo.modules.billing import reservation as billing_reservation
+
+    job, reused = await billing_reservation.reserve_and_create_job(
         session,
         tenant=tenant,
         kind=CAMPAIGN_JOB_KIND,
@@ -72,22 +74,17 @@ async def generate_campaign(
     )
     await session.commit()
 
-    if not reused:
-        enqueued = await enqueue_tenant_job(
-            pool,
-            "run_generation_job",
-            str(job.id),
-            tenant=tenant,
-            _job_id=f"gen:{job.id}",
+    if not reused and not await generation_service.safe_enqueue(
+        pool, job_id=job.id, tenant=tenant
+    ):
+        # P0-4F.17E.1: safe_enqueue catches transport exceptions (not just None);
+        # the queue-recovery sweeper re-dispatches any job orphaned by a crash or
+        # a lost Redis message (F-1).
+        await generation_service.mark_enqueue_failed(session, job_id=job.id)
+        await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
         )
-        if enqueued is None:
-            # Could not hand off to the worker — compensate so the job is never
-            # left orphaned in 'queued', then report unavailability.
-            await generation_service.mark_enqueue_failed(session, job_id=job.id)
-            await session.commit()
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
-            )
 
     return GenerationJobResponse.model_validate(job)
 

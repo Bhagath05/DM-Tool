@@ -235,7 +235,11 @@ async def execute_strategy_generation(
     except Exception as e:
         # Persist the failure on the record in its OWN transaction (survives the
         # runner's rollback), then re-raise so the job is marked failed as well.
+        # P0-4F.17D (F-8): under the job's AUTHORIZED org RLS context.
+        from aicmo.db import rls as _rls
+
         async with SessionLocal() as s2:
+            await _rls.set_org_context(s2, organization_id=tenant.organization_id)
             await _finish(
                 s2, str(record_id), status="failed", payload=None,
                 error=str(e)[:1000], evidence_grounding=evidence_grounding,
@@ -254,28 +258,57 @@ async def reconcile_abandoned_strategies(session: AsyncSession) -> int:
     death / stale sweep) but its record is still ``pending``, mark the record
     ``failed``. Keyed on the job's ``request_payload.record_id``.
 
-    Cross-tenant, status-only, best-effort — never runs an LLM or touches
-    billing. Idempotent (a record already ``failed`` is not matched). Returns the
-    number of records reconciled."""
-    res = await session.execute(
-        text(
-            """
-            UPDATE marketing_strategies m
-               SET status = 'failed',
-                   error = COALESCE(
-                       m.error,
-                       'Generation did not complete — the job failed or was abandoned.'
-                   )
-              FROM generation_jobs j
-             WHERE j.kind = 'strategy'
-               AND j.status = 'failed'
-               AND (j.request_payload ->> 'record_id')::uuid = m.id
-               AND m.status = 'pending'
-            """
+    Status-only, best-effort — never runs an LLM or touches billing. Idempotent
+    (a record already ``failed`` is not matched). Returns the number of records
+    reconciled.
+
+    P0-4F.17D (F-8): runs PER-ORGANIZATION under that org's AUTHORIZED RLS context
+    (no broad bypass). ``marketing_strategies``/``generation_jobs`` are
+    operational tables NOT in the RLS policy set, so enumerating affected orgs
+    needs no bypass; the per-org context is set for isolation consistency."""
+    from aicmo.db import rls as _rls
+
+    org_ids = (
+        await session.execute(
+            text(
+                """
+                SELECT DISTINCT m.organization_id
+                  FROM marketing_strategies m
+                  JOIN generation_jobs j
+                    ON j.kind = 'strategy'
+                   AND j.status = 'failed'
+                   AND (j.request_payload ->> 'record_id')::uuid = m.id
+                 WHERE m.status = 'pending'
+                """
+            )
         )
-    )
+    ).scalars().all()
+
+    reconciled = 0
+    for org_id in org_ids:
+        await _rls.set_org_context(session, organization_id=org_id)
+        res = await session.execute(
+            text(
+                """
+                UPDATE marketing_strategies m
+                   SET status = 'failed',
+                       error = COALESCE(
+                           m.error,
+                           'Generation did not complete — the job failed or was abandoned.'
+                       )
+                  FROM generation_jobs j
+                 WHERE j.kind = 'strategy'
+                   AND j.status = 'failed'
+                   AND (j.request_payload ->> 'record_id')::uuid = m.id
+                   AND m.status = 'pending'
+                   AND m.organization_id = :org
+                """
+            ),
+            {"org": str(org_id)},
+        )
+        reconciled += res.rowcount or 0
     await session.commit()
-    return res.rowcount or 0
+    return reconciled
 
 
 async def latest(

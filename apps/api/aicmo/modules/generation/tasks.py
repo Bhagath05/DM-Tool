@@ -46,4 +46,15 @@ async def run_generation_job(ctx, session, tenant: TenantEnvelope, job_id: str) 
         role_slugs=frozenset(tenant.role_slugs),
         permissions=frozenset(),
     )
-    return await generation_service.execute_job(session, tenant=tenant_ctx, job_id=jid)
+    result = await generation_service.execute_job(session, tenant=tenant_ctx, job_id=jid)
+
+    # P0-5C.2 — best-effort, fully isolated creative-recommendation follow-up.
+    # Runs ONLY after a successful completion, in its OWN session; any failure is
+    # swallowed and NEVER fails the job, removes the asset, consumes quota, or
+    # triggers a provider retry (the asset transaction has already committed).
+    if result.get("status") == "completed":
+        from aicmo.modules.advisor.creative_recommendation_builder import try_build_for_job
+
+        await try_build_for_job(tenant_ctx, jid)
+
+    return result

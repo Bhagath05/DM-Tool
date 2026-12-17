@@ -28,7 +28,6 @@ from aicmo.modules.strategist.schemas import (
     MarketingStrategyResponse,
 )
 from aicmo.queue.deps import get_arq_pool
-from aicmo.queue.enqueue import enqueue_tenant_job
 from aicmo.tenancy.context import TenantContext
 from aicmo.tenancy.dependencies import require_permission
 
@@ -72,24 +71,21 @@ async def generate(
             detail="A strategy generation is already in progress for this brand.",
         ) from exc
 
-    if not reused:
-        enqueued = await enqueue_tenant_job(
-            pool,
-            "run_generation_job",
-            str(job.id),
-            tenant=tenant,
-            _job_id=f"gen:{job.id}",
+    if not reused and not await generation_service.safe_enqueue(
+        pool, job_id=job.id, tenant=tenant
+    ):
+        # P0-4F.17E.1: safe_enqueue catches transport exceptions (not just None).
+        # Compensate the job + its pending record here; the queue-recovery sweeper
+        # also re-dispatches any strategy job orphaned by a crash or a lost Redis
+        # message (and its record is reconciled when the job reaches a terminal
+        # state) — so neither is left orphaned (F-1).
+        await generation_service.mark_enqueue_failed(session, job_id=job.id)
+        record.status = "failed"
+        record.error = "Could not enqueue the strategy job — the queue was unavailable."
+        await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
         )
-        if enqueued is None:
-            # Could not hand off to the worker — compensate so NEITHER the job
-            # nor its pending record is left orphaned, then report unavailability.
-            await generation_service.mark_enqueue_failed(session, job_id=job.id)
-            record.status = "failed"
-            record.error = "Could not enqueue the strategy job — the queue was unavailable."
-            await session.commit()
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_QUEUE_UNAVAILABLE
-            )
 
     return GenerationJobResponse.model_validate(job)
 
