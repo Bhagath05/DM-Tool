@@ -11,7 +11,7 @@
  *
  *   TODAY           → Today's Plan, Needs Approval
  *   GROW            → Leads, Opportunities, CRM, Market Intelligence
- *   CREATE          → Creative Studio, Publishing
+ *   CREATE          → Creative Studio, Campaigns, Publishing
  *   MARKETING BRAIN → Marketing Brain (/ai)
  *   MEASURE         → Measure (/analytics; Performance/Social/Lab/History are tabs)
  *   SETTINGS        → Workspace
@@ -31,6 +31,7 @@
 
 import {
   BarChart3,
+  CalendarRange,
   ChevronDown,
   Clapperboard,
   Compass,
@@ -102,6 +103,7 @@ const PRIMARY_NAV: NavGroup[] = [
     defaultOpen: true,
     items: [
       { href: "/studio", label: "Creative Studio", icon: Clapperboard },
+      { href: "/campaigns", label: "Campaigns", icon: CalendarRange },
       { href: "/publishing", label: "Publishing", icon: Send },
     ],
   },
