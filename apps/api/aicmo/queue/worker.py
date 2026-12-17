@@ -62,7 +62,14 @@ from aicmo.modules.business_brain.tasks import (  # noqa: E402
     run_business_brain_research,
     run_business_brain_website_research,
 )
+from aicmo.modules.generation.service import GENERATION_JOB_TIMEOUT_SECONDS  # noqa: E402
+from aicmo.modules.generation.tasks import run_generation_job  # noqa: E402
 from aicmo.modules.integrations.tasks import collect_metrics_cron  # noqa: E402
+from aicmo.modules.notifications.tasks import (  # noqa: E402
+    WEEKLY_BRIEF_JOB,
+    enqueue_weekly_brief_cron,
+    send_weekly_brief,
+)
 from aicmo.modules.operations.tasks import operations_cycle_cron  # noqa: E402
 from aicmo.modules.publishing.tasks import (  # noqa: E402
     publish_due_cron,
@@ -75,6 +82,18 @@ from aicmo.queue.reference import echo_tenant_job  # noqa: E402
 
 ALL_JOBS: list = [
     echo_tenant_job,
+    # P0-2A — asynchronous LLM generation (content pilot; kind-dispatched).
+    # Explicit, bounded policy: GENERATION_JOB_TIMEOUT_SECONDS per attempt, at
+    # most 2 tries. Idempotent + crash-recoverable: the job runner's atomic claim
+    # reclaims only jobs idle past this same timeout, so a retry never double-runs
+    # a live attempt or double-charges. The timeout and the stale-reclaim bound
+    # are the SAME constant so they can't drift.
+    func(
+        run_generation_job,
+        name="run_generation_job",
+        timeout=GENERATION_JOB_TIMEOUT_SECONDS,
+        max_tries=2,
+    ),
     generate_video_stub,
     render_design_video,
     evaluate_advisor_outcomes,
@@ -85,6 +104,9 @@ ALL_JOBS: list = [
     # System job (not tenant-scoped): resilient auth-email delivery with a
     # bounded retry budget for transient SMTP failures.
     func(send_auth_email, name=AUTH_EMAIL_JOB, max_tries=AUTH_EMAIL_MAX_TRIES),
+    # P0-6A — proactive weekly AI Coach brief (tenant-scoped). Bounded retries for
+    # transient SMTP failures; the dedup_key makes retries safe (never double-send).
+    func(send_weekly_brief, name=WEEKLY_BRIEF_JOB, max_tries=4),
 ]
 
 # P0-3 + P0-4: time-driven jobs. `run_at_startup=False`; arq fires them at the
@@ -132,6 +154,18 @@ CRON_JOBS: list = [
         enqueue_learning_cycle_cron,
         hour=2,
         minute=30,
+        second=0,
+        run_at_startup=False,
+    ),
+    # P0-6A — proactive weekly AI Coach brief. Monday 08:00; fans out one brief
+    # per active brand owner (verified email), gated by SMTP config + each user's
+    # weekly_digest/email preference (pause/resume). Weekly _job_id dedup +
+    # delivery dedup_key together guarantee at-most-once delivery per user/week.
+    cron(
+        enqueue_weekly_brief_cron,
+        weekday="mon",
+        hour=8,
+        minute=0,
         second=0,
         run_at_startup=False,
     ),

@@ -927,6 +927,121 @@ export interface ContentSearchResult {
   offset: number;
 }
 
+/** P0-2A — asynchronous generation job. POST /content/generate returns one of
+ *  these (202); the client polls GET /api/v1/jobs/{id} until it is terminal. */
+export type GenerationJobStatus = "queued" | "running" | "completed" | "failed";
+
+/** Best-effort companion image-render outcome for an ad job (P0-2B). */
+export type ImageRenderState =
+  | "rendered"
+  | "not_rendered"
+  | "quota_exhausted"
+  | "provider_failed";
+
+export interface ImageRenderStatus {
+  state: ImageRenderState;
+  detail?: string;
+}
+
+/** P0-5C.3 — an evidence reference behind a recommendation (authoritative). */
+export interface DataSourceRef {
+  key: string;
+  label: string;
+  value: string;
+}
+
+/** P0-5C.3 — typed reference to the produced asset the recommendation is about. */
+export interface CreativeResultRef {
+  kind: string;
+  id: string;
+}
+
+export interface CreativeVariantView {
+  result_ref: CreativeResultRef;
+  variant_key: string;
+}
+
+/** P0-5E.4A — one server-enumerated, selectable variant for the comparison UI.
+ *  The ENTIRE set is derived server-side from the asset's own output (the same
+ *  allowlist selection validates against). The frontend never constructs keys,
+ *  never infers variants, and never fabricates previews — `variant_key` is the
+ *  exact key the selection endpoint accepts; `label` is deterministic server
+ *  metadata; `preview` is safe user-facing copy or null when none is available. */
+export interface SelectableVariantView {
+  variant_key: string;
+  label: string;
+  preview: string | null;
+}
+
+/** P0-5C.3 — the persisted creative recommendation contract (read-only).
+ *  Deferred fields are null/empty from the API — never fabricated. */
+export interface CreativeRecommendationView {
+  id: string;
+  generation_job_id: string;
+  result_ref: CreativeResultRef;
+  advisor_recommendation_id: string;
+  verdict: "OK";
+  recommendation: string | null;
+  reason: string | null;
+  next_action: null;
+  confidence: number | null;
+  evidence: DataSourceRef[];
+  confidence_reason: string | null;
+  evidence_source: string | null;
+  assumptions: string[];
+  limitations: string[];
+  expected_result: string | null;
+  business_impact_category: string | null;
+  impact_metric: string | null;
+  impact_horizon: string | null;
+  impact_basis: string | null;
+  recommended_variant: CreativeVariantView | null;
+  selected_variant: CreativeVariantView | null;
+  alternatives: CreativeVariantView[];
+  /** P0-5E.4A — the FULL server-enumerated selectable set (authoritative asset
+   *  output). Optional for backward-compat with pre-4A snapshots; the frontend
+   *  treats a missing/empty value as "no selectable variants". */
+  selectable_variants?: SelectableVariantView[];
+  human_approval_required: boolean;
+  approval_status: "not_required" | "pending" | "approved" | "rejected";
+  approval_reference: string | null;
+  status: string;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type RecommendationReadState =
+  | "available"
+  | "generation_pending"
+  | "generation_failed"
+  | "not_generated";
+
+/** P0-5C.3 — the availability envelope from GET /jobs/{id}/recommendation. */
+export interface CreativeRecommendationReadResponse {
+  available: boolean;
+  state: RecommendationReadState;
+  recommendation: CreativeRecommendationView | null;
+}
+
+export interface GenerationJob {
+  id: string;
+  kind: string;
+  status: GenerationJobStatus;
+  result_content_id: string | null;
+  error_category: string | null;
+  error_message: string | null;
+  /** Small non-sensitive result summary — e.g. { image_render: {...} } for ads. */
+  result_summary: { image_render?: ImageRenderStatus } | null;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  /** P0-5C.3 — optional embedded recommendation snapshot (convenience only;
+   *  the dedicated GET /jobs/{id}/recommendation is authoritative). */
+  recommendation?: CreativeRecommendationView | null;
+}
+
 export interface ContentSearchParams {
   q?: string;
   content_type?: ContentType;
@@ -3014,6 +3129,77 @@ export interface ApprovalListResponse {
   items: ApprovalView[];
 }
 
+// --- Notification settings (P0-6A / P0-6A.1) -------------------------------
+export type NotificationChannel = "email" | "slack" | "sms";
+export type NotificationCategory =
+  | "weekly_digest"
+  | "winner_alert"
+  | "campaign_alert"
+  | "billing_alert"
+  | "security_alert"
+  | "system_alert";
+export type NotificationChannelDeliveryStatus = "placeholder" | "available";
+export type NotificationPreferenceSource = "user" | "admin" | "system";
+
+export interface NotificationChannelDescriptor {
+  id: NotificationChannel;
+  display_name: string;
+  description: string;
+  delivery_status: NotificationChannelDeliveryStatus;
+  pending_reason: string | null;
+}
+export interface NotificationCategoryDescriptor {
+  id: NotificationCategory;
+  display_name: string;
+  description: string;
+  default_channels: NotificationChannel[];
+  locked_channels: NotificationChannel[];
+}
+export interface NotificationCatalog {
+  categories: NotificationCategoryDescriptor[];
+  channels: NotificationChannelDescriptor[];
+}
+export interface PreferenceCell {
+  category: NotificationCategory;
+  channel: NotificationChannel;
+  enabled: boolean;
+  source: NotificationPreferenceSource;
+  locked: boolean;
+  updated_at: string | null;
+}
+export interface PreferenceMatrix {
+  cells: PreferenceCell[];
+}
+/** Only `enabled` is client-settable; source/locked are server-controlled. */
+export interface NotificationPreferenceUpdate {
+  category: NotificationCategory;
+  channel: NotificationChannel;
+  enabled: boolean;
+}
+export type NotificationDeliveryStatus =
+  | "queued"
+  | "sent"
+  | "failed"
+  | "suppressed"
+  | "skipped";
+export interface NotificationDeliveryView {
+  id: string;
+  category: string;
+  channel: string;
+  status: NotificationDeliveryStatus;
+  recipient: string | null;
+  subject: string | null;
+  attempts: number;
+  created_at: string;
+  sent_at: string | null;
+}
+export interface NotificationDeliveryList {
+  items: NotificationDeliveryView[];
+}
+export interface WeeklyBriefState {
+  paused: boolean;
+}
+
 // --- Marketing Brain agent (Phase 2–4B conversational runtime) -------------
 export type AgentEvidenceStatus = "ok" | "INSUFFICIENT_EVIDENCE";
 
@@ -3185,6 +3371,31 @@ export interface AgentMessage {
 
 export const api = {
   health: () => request<HealthResponse>("/health"),
+  /** P0-5C.3 — generation jobs. */
+  jobs: {
+    /** Authoritative, READ-ONLY recommendation read for a generation job.
+     *  Returns an availability envelope (never triggers a build/provider). */
+    getRecommendation: (jobId: string) =>
+      request<CreativeRecommendationReadResponse>(
+        `/api/v1/jobs/${jobId}/recommendation`,
+      ),
+    /** P0-5E.2 — select a server-enumerated variant for this job's recommendation.
+     *  The server validates `variantKey` against its own asset-derived allowlist;
+     *  actor/ownership/timestamp are server-derived. Returns the authoritative view. */
+    selectVariant: (jobId: string, variantKey: string) =>
+      request<CreativeRecommendationView>(
+        `/api/v1/jobs/${jobId}/recommendation/selection`,
+        { method: "PUT", body: JSON.stringify({ variant_key: variantKey }) },
+      ),
+    /** P0-5E.3 — request human approval for the PERSISTED selected variant. The
+     *  client sends NO action fields: the backend derives the variant + exact-action
+     *  fingerprint from authoritative records. Returns the created/active approval. */
+    requestApproval: (jobId: string) =>
+      request<ApprovalView>(
+        `/api/v1/jobs/${jobId}/recommendation/approval-request`,
+        { method: "POST", body: JSON.stringify({}) },
+      ),
+  },
   /**
    * First-party authentication. The session is an HttpOnly cookie set by the
    * backend on signin; the browser sends it automatically (credentials:
@@ -3432,11 +3643,56 @@ export const api = {
       }),
   },
   campaigns: {
-    generate: (payload: GenerateCampaignPayload) =>
-      request<CampaignPlan>("/api/v1/campaigns/generate", {
+    /** P0-2D — submit campaign-plan generation to the worker; returns a job (202).
+     *  Prefer `generateAndAwait`, which polls the job then fetches the completed
+     *  plan (with its per-day share URLs). */
+    generate: (payload: GenerateCampaignPayload, opts?: { idempotencyKey?: string }) =>
+      request<GenerationJob>("/api/v1/campaigns/generate", {
         method: "POST",
         body: JSON.stringify(payload),
+        headers: opts?.idempotencyKey
+          ? { "X-Idempotency-Key": opts.idempotencyKey }
+          : undefined,
       }),
+    /** Submit → poll the job → fetch the finished campaign plan. On failure
+     *  throws an ApiError whose `body` carries `{ category }` so the UI can tell
+     *  a terminal day-count mismatch (CampaignPlanIncompleteError) from other
+     *  failures. */
+    generateAndAwait: async (
+      payload: GenerateCampaignPayload,
+      opts?: { onStatus?: (status: GenerationJobStatus) => void },
+    ): Promise<CampaignPlan> => {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      const job = await request<GenerationJob>("/api/v1/campaigns/generate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "X-Idempotency-Key": idempotencyKey },
+      });
+      opts?.onStatus?.(job.status);
+      const deadline = Date.now() + 120_000;
+      let current: GenerationJob = job;
+      while (current.status === "queued" || current.status === "running") {
+        if (Date.now() > deadline) {
+          throw new ApiError(
+            "Generation is taking longer than expected. Please try again.",
+            504,
+            null,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+        current = await request<GenerationJob>(`/api/v1/jobs/${job.id}`);
+        opts?.onStatus?.(current.status);
+      }
+      if (current.status !== "completed" || !current.result_content_id) {
+        throw new ApiError(
+          current.error_message || "Campaign generation failed. Please try again.",
+          502,
+          { category: current.error_category },
+        );
+      }
+      return request<CampaignPlan>(`/api/v1/campaigns/${current.result_content_id}`);
+    },
     list: async (params: {
       saved_only?: boolean;
       campaign_type?: CampaignType;
@@ -3461,11 +3717,59 @@ export const api = {
       request<null>(`/api/v1/campaigns/${id}`, { method: "DELETE" }),
   },
   visuals: {
-    generate: (payload: GenerateVisualPayload) =>
-      request<GeneratedVisual>("/api/v1/visuals/generate", {
+    /** P0-2C — submit visual generation to the worker; returns a job (202).
+     *  Prefer `generateAndAwait`, which polls + fetches the completed visual
+     *  (with its auto-rendered image). The image render is STRICT: for image
+     *  types a render failure fails the job. */
+    generate: (payload: GenerateVisualPayload, opts?: { idempotencyKey?: string }) =>
+      request<GenerationJob>("/api/v1/visuals/generate", {
         method: "POST",
         body: JSON.stringify(payload),
+        headers: opts?.idempotencyKey
+          ? { "X-Idempotency-Key": opts.idempotencyKey }
+          : undefined,
       }),
+    /** Submit → poll the job → fetch the finished visual (its auto-rendered
+     *  image is in `renders`). On failure throws an ApiError whose `body`
+     *  carries `{ category }` so the UI can tell quota exhaustion
+     *  (VisualImageQuotaExhaustedError) from provider failure. */
+    generateAndAwait: async (
+      payload: GenerateVisualPayload,
+      opts?: { onStatus?: (status: GenerationJobStatus) => void },
+    ): Promise<GeneratedVisual> => {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      const job = await request<GenerationJob>("/api/v1/visuals/generate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "X-Idempotency-Key": idempotencyKey },
+      });
+      opts?.onStatus?.(job.status);
+      const deadline = Date.now() + 120_000;
+      let current: GenerationJob = job;
+      while (current.status === "queued" || current.status === "running") {
+        if (Date.now() > deadline) {
+          throw new ApiError(
+            "Generation is taking longer than expected. Please try again.",
+            504,
+            null,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+        current = await request<GenerationJob>(`/api/v1/jobs/${job.id}`);
+        opts?.onStatus?.(current.status);
+      }
+      if (current.status !== "completed" || !current.result_content_id) {
+        throw new ApiError(
+          current.error_message || "Visual generation failed. Please try again.",
+          502,
+          { category: current.error_category },
+        );
+      }
+      return request<GeneratedVisual>(
+        `/api/v1/visuals/${current.result_content_id}`,
+      );
+    },
     list: async (params: {
       saved_only?: boolean;
       visual_type?: VisualType;
@@ -3504,11 +3808,58 @@ export const api = {
       request<RenderQuotaStatus>("/api/v1/visuals/render-quota"),
   },
   ads: {
-    generate: (payload: GenerateAdPayload) =>
-      request<GeneratedAd>("/api/v1/ads/generate", {
+    /** P0-2B — submit ad generation to the worker; returns a job (202).
+     *  Prefer `generateAndAwait`, which polls + fetches the ad + image status. */
+    generate: (payload: GenerateAdPayload, opts?: { idempotencyKey?: string }) =>
+      request<GenerationJob>("/api/v1/ads/generate", {
         method: "POST",
         body: JSON.stringify(payload),
+        headers: opts?.idempotencyKey
+          ? { "X-Idempotency-Key": opts.idempotencyKey }
+          : undefined,
       }),
+    /** Submit → poll the job → fetch the finished ad. The companion image is
+     *  best-effort: `imageRender` reports rendered / quota_exhausted /
+     *  provider_failed so the UI can show a notice. A per-call idempotency key
+     *  makes an accidental double-submit reuse the same job. */
+    generateAndAwait: async (
+      payload: GenerateAdPayload,
+      opts?: { onStatus?: (status: GenerationJobStatus) => void },
+    ): Promise<{ ad: GeneratedAd; imageRender: ImageRenderStatus | null }> => {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      const job = await request<GenerationJob>("/api/v1/ads/generate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "X-Idempotency-Key": idempotencyKey },
+      });
+      opts?.onStatus?.(job.status);
+      const deadline = Date.now() + 120_000;
+      let current: GenerationJob = job;
+      while (current.status === "queued" || current.status === "running") {
+        if (Date.now() > deadline) {
+          throw new ApiError(
+            "Generation is taking longer than expected. Please try again.",
+            504,
+            null,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+        current = await request<GenerationJob>(`/api/v1/jobs/${job.id}`);
+        opts?.onStatus?.(current.status);
+      }
+      if (current.status !== "completed" || !current.result_content_id) {
+        throw new ApiError(
+          current.error_message || "Ad generation failed. Please try again.",
+          502,
+          null,
+        );
+      }
+      const ad = await request<GeneratedAd>(
+        `/api/v1/ads/${current.result_content_id}`,
+      );
+      return { ad, imageRender: current.result_summary?.image_render ?? null };
+    },
     list: async (params: {
       saved_only?: boolean;
       ad_type?: AdType;
@@ -3535,11 +3886,62 @@ export const api = {
       request<null>(`/api/v1/ads/${id}`, { method: "DELETE" }),
   },
   content: {
-    generate: (payload: GenerateContentPayload) =>
-      request<GeneratedContent>("/api/v1/content/generate", {
+    /** P0-2A — submit content generation to the worker; returns a job (202).
+     *  Prefer `generateAndAwait` which also polls + fetches the result. */
+    generate: (payload: GenerateContentPayload, opts?: { idempotencyKey?: string }) =>
+      request<GenerationJob>("/api/v1/content/generate", {
         method: "POST",
         body: JSON.stringify(payload),
+        headers: opts?.idempotencyKey
+          ? { "X-Idempotency-Key": opts.idempotencyKey }
+          : undefined,
       }),
+    /** Submit → poll the job → fetch the finished content. A per-call
+     *  idempotency key makes an accidental double-submit reuse the same job
+     *  (no duplicate generation). `onStatus` drives a progress indicator. */
+    generateAndAwait: async (
+      payload: GenerateContentPayload,
+      opts?: {
+        onStatus?: (status: GenerationJobStatus) => void;
+        /** P0-5D — receive the terminal job (its id drives the recommendation
+         *  read). Optional + non-breaking; the asset is still the return value. */
+        onJob?: (job: GenerationJob) => void;
+      },
+    ): Promise<GeneratedContent> => {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      const job = await request<GenerationJob>("/api/v1/content/generate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "X-Idempotency-Key": idempotencyKey },
+      });
+      opts?.onStatus?.(job.status);
+      const deadline = Date.now() + 120_000; // bounded client-side wait
+      let current: GenerationJob = job;
+      while (current.status === "queued" || current.status === "running") {
+        if (Date.now() > deadline) {
+          throw new ApiError(
+            "Generation is taking longer than expected. Please try again.",
+            504,
+            null,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+        current = await request<GenerationJob>(`/api/v1/jobs/${job.id}`);
+        opts?.onStatus?.(current.status);
+      }
+      opts?.onJob?.(current);
+      if (current.status !== "completed" || !current.result_content_id) {
+        throw new ApiError(
+          current.error_message || "Generation failed. Please try again.",
+          502,
+          null,
+        );
+      }
+      return request<GeneratedContent>(
+        `/api/v1/content/${current.result_content_id}`,
+      );
+    },
     byId: (id: string) =>
       request<GeneratedContent>(`/api/v1/content/${id}`),
     list: async (params: {
@@ -3853,6 +4255,28 @@ export const api = {
         method: "POST",
         body: JSON.stringify({}),
       }),
+  },
+  notifications: {
+    /**
+     * Notification settings (P0-6A / P0-6A.1): the authoritative server-side
+     * preference matrix, the proactive weekly-brief pause/resume, and the user's
+     * own delivery history. Tenant + user are resolved server-side; a user only
+     * ever reads/writes their own rows.
+     */
+    catalog: () => request<NotificationCatalog>("/api/v1/notifications/catalog"),
+    getPreferences: () => request<PreferenceMatrix>("/api/v1/notifications/preferences"),
+    updatePreferences: (updates: NotificationPreferenceUpdate[]) =>
+      request<PreferenceMatrix>("/api/v1/notifications/preferences", {
+        method: "PUT",
+        body: JSON.stringify({ updates }),
+      }),
+    deliveries: (limit = 50) =>
+      request<NotificationDeliveryList>(`/api/v1/notifications/deliveries?limit=${limit}`),
+    weeklyBriefState: () => request<WeeklyBriefState>("/api/v1/notifications/weekly-brief"),
+    pauseWeeklyBrief: () =>
+      request<WeeklyBriefState>("/api/v1/notifications/weekly-brief/pause", { method: "POST", body: "{}" }),
+    resumeWeeklyBrief: () =>
+      request<WeeklyBriefState>("/api/v1/notifications/weekly-brief/resume", { method: "POST", body: "{}" }),
   },
   system: {
     /** Storage capability — whether durable object storage is configured. */

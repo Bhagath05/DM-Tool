@@ -19,11 +19,13 @@ from datetime import datetime
 from sqlalchemy import (
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     String,
     Text,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -37,6 +39,27 @@ class IntegrationConnection(Base):
     the partial unique index in migration 0022."""
 
     __tablename__ = "integration_connection"
+    # P0-4B — declare existing DB indexes, incl. the partial unique expression
+    # index on COALESCE(brand_id, <nil-uuid>) that enforces one active
+    # connection per (org, brand-or-global, provider). No schema change.
+    __table_args__ = (
+        Index("ix_integration_connection_brand_id", "brand_id"),
+        Index("ix_integration_connection_brand_org", "organization_id", "brand_id"),
+        Index("ix_integration_connection_created_by_user_id", "created_by_user_id"),
+        Index(
+            "ix_integration_connection_one_active",
+            "organization_id",
+            text("COALESCE(brand_id, '00000000-0000-0000-0000-000000000000'::uuid)"),
+            "provider_slug",
+            unique=True,
+            postgresql_where=text(
+                "((state)::text = ANY ((ARRAY['PENDING_AUTH'::character varying, "
+                "'ACTIVE'::character varying, 'EXPIRED'::character varying, "
+                "'ERROR'::character varying, 'SUSPENDED'::character varying])::text[]))"
+            ),
+        ),
+        Index("ix_integration_connection_provider", "provider_slug", "state"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -160,6 +183,10 @@ class IntegrationEvent(Base):
     """
 
     __tablename__ = "integration_event"
+    # P0-4B — declare existing DB composite index (single-col indexes stay).
+    __table_args__ = (
+        Index("ix_integration_event_org_occurred", "organization_id", "occurred_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4

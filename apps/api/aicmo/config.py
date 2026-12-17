@@ -1,5 +1,8 @@
+import ipaddress
+import socket
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -203,8 +206,8 @@ class Settings(BaseSettings):
     operations_max_reasoning_tasks: int = Field(default=5, ge=0)
     operations_max_content_tasks: int = Field(default=5, ge=0)
     operations_pipeline_enabled: bool = Field(default=False)
-    operations_decision_cooldown_seconds: int = Field(default=21600)   # 6h
-    operations_learning_cooldown_seconds: int = Field(default=86400)   # 24h
+    operations_decision_cooldown_seconds: int = Field(default=21600)  # 6h
+    operations_learning_cooldown_seconds: int = Field(default=86400)  # 24h
 
     # -----------------------------------------------------------------
     # Creative Platform / Video (Creative Core V0). Ships DARK:
@@ -435,6 +438,56 @@ def _looks_like_placeholder(value: str) -> bool:
     return any(token in value for token in _PLACEHOLDER_TOKENS)
 
 
+def _is_loopback_host(host: str | None) -> bool:
+    """True if ``host`` targets the local machine, decided WITHOUT DNS.
+
+    Proper IP parsing (not substring matching) so a prod connection can't slip
+    past the guard via a non-canonical loopback form. Handles:
+      * case-insensitivity + a trailing dot ("LOCALHOST", "localhost.");
+      * the literal ``localhost``;
+      * the whole IPv4 loopback range 127.0.0.0/8 ("127.0.0.1", "127.0.0.2");
+      * non-canonical numeric IPv4 shorthand that resolves numerically into that
+        range ("127.1", the 32-bit decimal "2130706433", "0x7f000001");
+      * IPv6 loopback ("::1", "[::1]", the fully-expanded form).
+    A real hostname (e.g. a managed DB/Redis host) is never numeric-parsable, so
+    it returns False and is preserved. ``inet_aton`` parses numeric forms only
+    and performs no name resolution.
+    """
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    if h.startswith("[") and h.endswith("]"):  # bracketed IPv6 literal
+        h = h[1:-1]
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        pass
+    try:
+        packed = socket.inet_aton(h)  # numeric IPv4 shorthand/decimal/hex, no DNS
+    except OSError:
+        return False
+    return ipaddress.IPv4Address(packed).is_loopback
+
+
+def _url_is_missing_or_loopback(url: str) -> bool:
+    """True if a required production connection URL is empty or targets loopback.
+
+    Extracts the host with ``urlsplit`` (no DNS) and applies ``_is_loopback_host``.
+    Shared by the API and worker guards so DATABASE_URL / REDIS_URL are validated
+    identically.
+    """
+    u = (url or "").strip()
+    if not u:
+        return True
+    try:
+        host = urlsplit(u).hostname
+    except ValueError:
+        host = None
+    return _is_loopback_host(host)
+
+
 def validate_production_secrets(settings: "Settings") -> None:
     """Refuse to boot in production with placeholder / missing secrets.
 
@@ -460,13 +513,26 @@ def validate_production_secrets(settings: "Settings") -> None:
     # scheduled/background job never runs, with no error at request time.
     # Turn that silent failure into a loud boot failure. (P-stab: this is the
     # exact misconfiguration the stabilization audit found in the wild.)
-    redis = (settings.redis_url or "").strip()
-    if not redis or "localhost" in redis or "127.0.0.1" in redis or "::1" in redis:
+    if _url_is_missing_or_loopback(settings.redis_url):
         errors.append(
-            "REDIS_URL is missing or points at localhost. Production needs a "
-            "real Redis instance — the background worker, job queue and cache "
-            "all depend on it (set REDIS_URL to the managed Redis connection "
+            "REDIS_URL is missing or points at localhost/loopback. Production "
+            "needs a real Redis instance — the background worker, job queue and "
+            "cache all depend on it (set REDIS_URL to the managed Redis connection "
             "string)."
+        )
+
+    # The database is the other HARD production dependency. An unset DATABASE_URL
+    # silently falls back to the aicmo:aicmo@localhost default (the field default
+    # above), so a prod API would boot pointing at a local/empty database and only
+    # fail at the first query. Fail closed at boot instead, and never let
+    # production run against a local database (loopback in any form). Mirrors
+    # validate_worker_secrets, which guards the worker's DATABASE_URL identically.
+    if _url_is_missing_or_loopback(settings.database_url):
+        errors.append(
+            "DATABASE_URL is missing or points at localhost/loopback. Production "
+            "needs a real managed Postgres instance — set DATABASE_URL to the "
+            "managed database connection string (the app must never run against a "
+            "local database in production)."
         )
 
     # Required secret bundles in prod. Each tuple is (env_name, value).
@@ -515,8 +581,7 @@ def validate_production_secrets(settings: "Settings") -> None:
         ):
             if _looks_like_placeholder(value):
                 errors.append(
-                    f"{name} is missing or a placeholder, but BILLING_LIVE_ENABLED "
-                    "is true."
+                    f"{name} is missing or a placeholder, but BILLING_LIVE_ENABLED is true."
                 )
 
     # Video/creative provider secrets required ONLY when video is enabled
@@ -534,19 +599,16 @@ def validate_production_secrets(settings: "Settings") -> None:
             settings.elevenlabs_api_key
         ):
             errors.append("ELEVENLABS_API_KEY is missing, but TTS_DEFAULT_PROVIDER=elevenlabs.")
-        if settings.media_backend in ("s3", "r2") and _looks_like_placeholder(
-            settings.s3_bucket
-        ):
-            errors.append(
-                f"S3_BUCKET is missing, but MEDIA_BACKEND={settings.media_backend}."
-            )
+        if settings.media_backend in ("s3", "r2") and _looks_like_placeholder(settings.s3_bucket):
+            errors.append(f"S3_BUCKET is missing, but MEDIA_BACKEND={settings.media_backend}.")
 
     if errors:
         bullets = "\n  - ".join(errors)
         raise SystemExit(
             "FATAL: production environment has missing or placeholder secrets. "
-            "Refusing to start.\n  - " + bullets +
-            "\n\nSee docs/security/SECRETS.md for the rotation runbook."
+            "Refusing to start.\n  - "
+            + bullets
+            + "\n\nSee docs/security/SECRETS.md for the rotation runbook."
         )
 
 
@@ -567,12 +629,10 @@ def validate_worker_secrets(settings: "Settings") -> None:
 
     missing: list[str] = []
 
-    redis = (settings.redis_url or "").strip()
-    if not redis or "localhost" in redis or "127.0.0.1" in redis or "::1" in redis:
+    if _url_is_missing_or_loopback(settings.redis_url):
         missing.append("REDIS_URL")
 
-    db = (settings.database_url or "").strip()
-    if not db or "localhost" in db or "127.0.0.1" in db or "::1" in db:
+    if _url_is_missing_or_loopback(settings.database_url):
         missing.append("DATABASE_URL")
 
     for name, value in (

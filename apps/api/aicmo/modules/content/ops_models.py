@@ -24,6 +24,18 @@ class ContentVersion(Base, TimestampMixin, TenantMixin):
 
     __tablename__ = "content_versions"
 
+    # P0-4F.17E.4B — brand_id is NULLABLE here (overrides TenantMixin's NOT NULL)
+    # to match the DB: migration 0058 created this content-ops column nullable
+    # (Stage-2 — the NOT-NULL flip was deferred) and no migration flips it. New
+    # rows always set brand_id in the service layer, and all reads stay
+    # brand-scoped. Mirrors the existing ContentFolder override; no migration.
+    brand_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("brands.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
+    )
+
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
@@ -47,6 +59,18 @@ class ContentFolder(Base, TimestampMixin, TenantMixin):
     """A folder or collection for organising assets. `parent_id` allows nesting."""
 
     __tablename__ = "content_folders"
+
+    # P0-4B — brand_id is NULLABLE here (overrides TenantMixin's NOT NULL) to
+    # match the DB. Legacy folders predate reliable brand attribution and their
+    # ownership cannot be proven (no content FK; created_by_user_id→brand is
+    # ambiguous), so we never guess. New folders always set brand_id in the
+    # service layer, and all reads stay brand-scoped. Keeps the DB FK + index.
+    brand_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("brands.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -73,6 +97,18 @@ class ContentComment(Base, TimestampMixin, TenantMixin):
     list of mentioned user ids; `resolved` toggles the thread state."""
 
     __tablename__ = "content_comments"
+
+    # P0-4F.17E.4B — brand_id is NULLABLE here (overrides TenantMixin's NOT NULL)
+    # to match the DB: migration 0058 created this content-ops column nullable
+    # (Stage-2 — the NOT-NULL flip was deferred) and no migration flips it. New
+    # rows always set brand_id in the service layer, and all reads stay
+    # brand-scoped. Mirrors the existing ContentFolder override; no migration.
+    brand_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("brands.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -102,6 +138,18 @@ class ContentReviewEvent(Base, TimestampMixin, TenantMixin):
     asset's review_status."""
 
     __tablename__ = "content_review_events"
+
+    # P0-4F.17E.4B — brand_id is NULLABLE here (overrides TenantMixin's NOT NULL)
+    # to match the DB: migration 0058 created this content-ops column nullable
+    # (Stage-2 — the NOT-NULL flip was deferred) and no migration flips it. New
+    # rows always set brand_id in the service layer, and all reads stay
+    # brand-scoped. Mirrors the existing ContentFolder override; no migration.
+    brand_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("brands.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4

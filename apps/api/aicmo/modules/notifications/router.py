@@ -24,19 +24,21 @@ Endpoints:
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aicmo.db.session import get_db
-from aicmo.modules.notifications import service
+from aicmo.modules.notifications import dispatch, service
 from aicmo.modules.notifications.schemas import (
     NotificationCatalog,
+    NotificationDeliveryList,
+    NotificationDeliveryView,
     PreferenceMatrix,
     UpdatePreferencesPayload,
+    WeeklyBriefState,
 )
 from aicmo.tenancy.context import TenantContext
 from aicmo.tenancy.dependencies import require_tenant
-
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
 
@@ -91,10 +93,92 @@ async def update_preferences(
 
     Locked cells (billing/security email) are silently coerced to
     enabled=True — see service module docstring.
+
+    P0-6A.1: the service only flushes (so it can be composed inside a larger
+    unit of work); the HTTP handler owns the commit. Without it the upsert is
+    rolled back on session close and the change silently never persists.
     """
-    return await service.upsert_preferences(
+    matrix = await service.upsert_preferences(
         session,
         user_id=tenant.user_uuid,
         organization_id=tenant.organization_id,
         updates=payload.updates,
     )
+    await session.commit()
+    return matrix
+
+
+# ---------------------------------------------------------------------
+#  P0-6A — delivery history + proactive weekly-brief pause/resume
+# ---------------------------------------------------------------------
+
+
+@router.get(
+    "/deliveries",
+    response_model=NotificationDeliveryList,
+    status_code=status.HTTP_200_OK,
+    summary="Current user's notification delivery history (newest first)",
+)
+async def list_deliveries(
+    tenant: TenantContext = Depends(_RequireTenant),
+    session: AsyncSession = Depends(get_db),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> NotificationDeliveryList:
+    """The authenticated user's OWN delivery records (tenant-scoped). Status +
+    routing only — never message bodies."""
+    rows = await dispatch.list_deliveries(
+        session, tenant=tenant, user_id=tenant.user_uuid, limit=limit
+    )
+    return NotificationDeliveryList(
+        items=[NotificationDeliveryView.model_validate(r, from_attributes=True) for r in rows]
+    )
+
+
+@router.get(
+    "/weekly-brief",
+    response_model=WeeklyBriefState,
+    status_code=status.HTTP_200_OK,
+    summary="Whether the current user's proactive weekly brief is paused",
+)
+async def get_weekly_brief_state(
+    tenant: TenantContext = Depends(_RequireTenant),
+    session: AsyncSession = Depends(get_db),
+) -> WeeklyBriefState:
+    paused = await service.weekly_brief_paused(
+        session, user_id=tenant.user_uuid, organization_id=tenant.organization_id
+    )
+    return WeeklyBriefState(paused=paused)
+
+
+@router.post(
+    "/weekly-brief/pause",
+    response_model=WeeklyBriefState,
+    status_code=status.HTTP_200_OK,
+    summary="Pause the current user's proactive weekly brief",
+)
+async def pause_weekly_brief(
+    tenant: TenantContext = Depends(_RequireTenant),
+    session: AsyncSession = Depends(get_db),
+) -> WeeklyBriefState:
+    paused = await service.set_weekly_brief_paused(
+        session, user_id=tenant.user_uuid, organization_id=tenant.organization_id, paused=True
+    )
+    await session.commit()
+    return WeeklyBriefState(paused=paused)
+
+
+@router.post(
+    "/weekly-brief/resume",
+    response_model=WeeklyBriefState,
+    status_code=status.HTTP_200_OK,
+    summary="Resume the current user's proactive weekly brief",
+)
+async def resume_weekly_brief(
+    tenant: TenantContext = Depends(_RequireTenant),
+    session: AsyncSession = Depends(get_db),
+) -> WeeklyBriefState:
+    paused = await service.set_weekly_brief_paused(
+        session, user_id=tenant.user_uuid, organization_id=tenant.organization_id, paused=False
+    )
+    await session.commit()
+    return WeeklyBriefState(paused=paused)

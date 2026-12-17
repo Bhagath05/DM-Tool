@@ -3,8 +3,8 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, String, Text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import CheckConstraint, DateTime, Index, String, Text, text
+from sqlalchemy.dialects.postgresql import CITEXT, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aicmo.db.base import Base, TimestampMixin
@@ -24,10 +24,16 @@ class User(Base, TimestampMixin):
     """
 
     __tablename__ = "users"
+    # P0-4B — declare existing DB partial index alongside existing constraint.
     __table_args__ = (
         CheckConstraint(
             "status IN ('active', 'suspended', 'deleted')",
             name="ck_users_status",
+        ),
+        Index(
+            "ix_users_status_active",
+            "status",
+            postgresql_where=text("((status)::text <> 'deleted'::text)"),
         ),
     )
 
@@ -36,8 +42,9 @@ class User(Base, TimestampMixin):
     # migration so historical rows and any external references survive; new
     # first-party accounts leave it NULL. No longer the authentication key.
     clerk_user_id: Mapped[str | None] = mapped_column(Text, unique=True, nullable=True)
-    # CITEXT in the DB (case-insensitive). SQLAlchemy treats as plain str.
-    email: Mapped[str] = mapped_column(Text, unique=True)
+    # CITEXT in the DB (case-insensitive uniqueness + comparison). Declared as
+    # CITEXT (P0-4B) so ORM metadata matches the DB; still a plain str in Python.
+    email: Mapped[str] = mapped_column(CITEXT, unique=True)
     display_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     avatar_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     # First-party authentication. `password_hash` is an Argon2id PHC string

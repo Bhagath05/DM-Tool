@@ -231,7 +231,9 @@ export function QuickGenerateModal({
           goal: context.request.goal,
           tone: context.request.tone,
         };
-        const result = await api.content.generate(payload);
+        // P0-2A — generation runs on the worker: submit → poll → fetch.
+        // The "loading" state covers the full async duration.
+        const result = await api.content.generateAndAwait(payload);
         if (cancelled) return;
         setState({ kind: "ready", result });
       } catch (e) {

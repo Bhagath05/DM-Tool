@@ -7,7 +7,7 @@ from aicmo.security.csv_safety import csv_safe, csv_safe_row
 
 
 def test_formula_triggers_are_prefixed():
-    for bad in ("=HYPERLINK(\"http://x\")", "+1+1", "-2+3", "@SUM(A1)", "\t=1", "\r=1"):
+    for bad in ('=HYPERLINK("http://x")', "+1+1", "-2+3", "@SUM(A1)", "\t=1", "\r=1"):
         out = csv_safe(bad)
         assert out.startswith("'"), bad
 

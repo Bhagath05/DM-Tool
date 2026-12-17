@@ -45,16 +45,18 @@ from aicmo.modules.notifications.schemas import (
 #  Channels
 # ---------------------------------------------------------------------
 
-# Every channel is 'placeholder' in Phase 10.2b. The pending_reason
-# strings are the exact copy the UI surfaces — kept here so a/b copy
-# changes don't require a frontend PR.
+# The pending_reason strings are the exact copy the UI surfaces — kept here so
+# a/b copy changes don't require a frontend PR. P0-6A shipped the email
+# dispatcher, so email is 'available'; slack/sms remain 'placeholder'. (A given
+# deployment without SMTP configured still records honest 'skipped' deliveries —
+# availability is "the channel exists", gated per-environment by SMTP config.)
 _CHANNELS: tuple[ChannelDescriptor, ...] = (
     ChannelDescriptor(
         id="email",
         display_name="Email",
         description="Delivered to your account email address.",
-        delivery_status="placeholder",
-        pending_reason="Email delivery launches with notifications dispatcher.",
+        delivery_status="available",
+        pending_reason=None,
     ),
     ChannelDescriptor(
         id="slack",

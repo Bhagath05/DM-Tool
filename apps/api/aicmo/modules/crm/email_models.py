@@ -13,7 +13,17 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -116,6 +126,12 @@ class EmailEnrollment(Base, TimestampMixin, TenantMixin):
 
 class Email(Base, TimestampMixin, TenantMixin):
     __tablename__ = "crm_emails"
+    # P0-4B — split track_token's unique index into a non-unique Index + a
+    # named UniqueConstraint to match the existing DB objects (no schema change).
+    __table_args__ = (
+        Index("ix_crm_emails_track_token", "track_token"),
+        UniqueConstraint("track_token", name="crm_emails_track_token_key"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     template_id: Mapped[uuid.UUID | None] = mapped_column(PgUUID(as_uuid=True), ForeignKey("crm_email_templates.id", ondelete="SET NULL"), nullable=True)
@@ -127,7 +143,7 @@ class Email(Base, TimestampMixin, TenantMixin):
     # draft|queued|sent|delivered|bounced|failed
     status: Mapped[str] = mapped_column(String(12), server_default="draft", index=True)
     # Unguessable token embedded in the tracking pixel / links / unsubscribe URL.
-    track_token: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    track_token: Mapped[str] = mapped_column(String(64))
     provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
     provider_message_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

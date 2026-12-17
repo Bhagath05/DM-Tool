@@ -122,6 +122,74 @@ async def monitor_system_cron(ctx: dict) -> dict:
             slow_queries=slow["breached"],
         )
 
+    # P0-2A.1 — reclaim/fail abandoned async generation jobs (worker-death
+    # recovery). Reuses this existing every-minute cron. Best-effort: a sweep
+    # failure must never break the health report. Status-only + atomic, so it
+    # cannot create content or billing (see service.sweep_abandoned_jobs).
+    try:
+        from aicmo.db.session import SessionLocal
+        from aicmo.modules.generation.service import sweep_abandoned_jobs
+
+        async with SessionLocal() as _s:
+            report["generation_abandoned_swept"] = await sweep_abandoned_jobs(_s)
+    except Exception as e:  # maintenance sweep never fails the health report
+        log.warning("generation.sweep_failed", error=str(e)[:200])
+
+    # P0-2E — record-level backstop: reconcile strategy records left 'pending'
+    # whose generation job reached a terminal 'failed' state (timeout/worker
+    # death/stale sweep). Runs after the job sweep. Status-only + best-effort;
+    # never runs an LLM or touches billing.
+    try:
+        from aicmo.db.session import SessionLocal
+        from aicmo.modules.strategist.service import reconcile_abandoned_strategies
+
+        async with SessionLocal() as _s:
+            report["strategy_records_reconciled"] = await reconcile_abandoned_strategies(_s)
+    except Exception as e:  # reconciliation never fails the health report
+        log.warning("strategist.reconcile_failed", error=str(e)[:200])
+
+    # P0-4F.17C — provider-operation ledger recovery: sweep SUBMITTED operations
+    # abandoned past the stale bound → UNKNOWN (status-only, per authorized tenant
+    # context, NEVER a recall). Best-effort; never fails the health report.
+    try:
+        from aicmo.db.session import SessionLocal
+        from aicmo.modules.generation.provider_ops import (
+            sweep_stale_provider_operations,
+        )
+
+        async with SessionLocal() as _s:
+            report["provider_ops_swept_unknown"] = await sweep_stale_provider_operations(_s)
+    except Exception as e:  # maintenance sweep never fails the health report
+        log.warning("provider_ops.sweep_failed", error=str(e)[:200])
+
+    # P0-4F.17E.1 — queue recovery (F-1): re-dispatch generation jobs stuck QUEUED
+    # with no live queue message (crash / lost Redis message). Uses this cron's own
+    # ARQ pool; bounded, per-org authorized context, idempotent (_job_id dedup +
+    # atomic claim). Best-effort; gracefully skips when the pool is unavailable.
+    try:
+        from aicmo.db.session import SessionLocal
+        from aicmo.modules.generation.service import recover_orphaned_queued_jobs
+
+        pool = ctx.get("redis")
+        if pool is not None:
+            async with SessionLocal() as _s:
+                report["queue_recovery"] = await recover_orphaned_queued_jobs(_s, pool=pool)
+    except Exception as e:  # recovery sweep never fails the health report
+        log.warning("generation.queue_recovery_failed", error=str(e)[:200])
+
+    # P0-4F.17E.3 — quota-reservation reconciliation (F-4): settle/release/retain
+    # reservations whose job reached a terminal state (backstop to the inline
+    # settle; conservative for ambiguous provider outcomes). Bounded, per-org
+    # authorized context, idempotent. Best-effort; never fails the health report.
+    try:
+        from aicmo.db.session import SessionLocal
+        from aicmo.modules.billing.reservation import reconcile_reservations
+
+        async with SessionLocal() as _s:
+            report["quota_reservations_reconciled"] = await reconcile_reservations(_s)
+    except Exception as e:  # reconciliation sweep never fails the health report
+        log.warning("billing.quota_reconcile_failed", error=str(e)[:200])
+
     return report
 
 

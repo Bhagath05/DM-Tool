@@ -71,26 +71,24 @@ async def _validate_link_ownership(
             )
 
 
-async def generate(
+async def _resolve_profile_and_links(
     session: AsyncSession,
     *,
     tenant: TenantContext,
     payload: GenerateRequest,
-) -> GeneratedContentResponse:
-    profile_row = await onboarding_service.get_profile_or_none(
-        session, tenant.brand_id
-    )
+) -> tuple[BusinessProfileResponse, str | None]:
+    """Cheap request-path validation (no LLM, no quota). Raises HTTP 4xx on a
+    missing profile, an off-brand platform, a bad landing page, or a
+    cross-tenant traceability link. Returns the profile + resolved landing slug.
+    Shared by the synchronous path, the async request-path validation, and the
+    worker executor (re-validated there as defense in depth)."""
+    profile_row = await onboarding_service.get_profile_or_none(session, tenant.brand_id)
     if profile_row is None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Complete business onboarding before generating content",
         )
     profile = BusinessProfileResponse.model_validate(profile_row)
-
-    # Phase 1 — soft usage gate (record-only until enforcement enabled).
-    await billing_live.enforce_quota(
-        session, organization_id=tenant.organization_id, kind="generation"
-    )
 
     if (
         payload.content_type not in NON_PLATFORM_TYPES
@@ -114,7 +112,77 @@ async def generate(
 
     # Phase 6.2 — validate optional traceability links before doing any work.
     await _validate_link_ownership(session, tenant=tenant, payload=payload)
+    return profile, landing_slug
 
+
+async def validate_generation_request(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    payload: GenerateRequest,
+) -> None:
+    """Full request-path pre-enqueue check (P0-2A): input + RBAC-scoped
+    ownership + the usage quota. Runs BEFORE a job is enqueued so an invalid or
+    over-quota request fails fast with the same 4xx it always did — never a
+    queued job that can't succeed."""
+    await _resolve_profile_and_links(session, tenant=tenant, payload=payload)
+    # Phase 1 — soft usage gate (record-only until enforcement enabled).
+    await billing_live.enforce_quota(
+        session, organization_id=tenant.organization_id, kind="generation"
+    )
+
+
+async def execute_content_generation(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    payload: GenerateRequest,
+) -> uuid.UUID:
+    """Worker-path body (P0-2A): the LLM call + persistence. Re-validates
+    ownership (the request may have changed since enqueue) but does NOT re-run
+    the quota gate (enforced at the request) and does NOT commit — the
+    generation-job runner commits the asset + the job's completion atomically.
+    Returns the created content id."""
+    profile, _landing_slug = await _resolve_profile_and_links(
+        session, tenant=tenant, payload=payload
+    )
+    row = await _run_generation(session, tenant=tenant, payload=payload, profile=profile)
+    return row.id
+
+
+async def generate(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    payload: GenerateRequest,
+) -> GeneratedContentResponse:
+    """Synchronous generation — retained for internal callers (advisor
+    auto-execute, bundle generation). The HTTP endpoint is now asynchronous
+    (202 + job polling); see router + the generation module."""
+    profile, landing_slug = await _resolve_profile_and_links(
+        session, tenant=tenant, payload=payload
+    )
+    # Phase 1 — soft usage gate (record-only until enforcement enabled).
+    await billing_live.enforce_quota(
+        session, organization_id=tenant.organization_id, kind="generation"
+    )
+    row = await _run_generation(session, tenant=tenant, payload=payload, profile=profile)
+    await session.commit()
+    await session.refresh(row)
+    return _to_response(row, landing_slug=landing_slug)
+
+
+async def _run_generation(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    payload: GenerateRequest,
+    profile: BusinessProfileResponse,
+) -> GeneratedContent:
+    """The LLM call + all persistence (content row, learning + audit records,
+    metered billing, publishing asset, version snapshot). Adds to ``session``
+    but does NOT commit — the caller owns the transaction so the asset, its
+    metered charge, and (async) the job's completion commit atomically."""
     trend_row = await trends_service.get_report(session, tenant.brand_id)
     trend_analysis: TrendAnalysis | None = None
     trend_report_id: uuid.UUID | None = None
@@ -124,9 +192,7 @@ async def generate(
 
     context = None
     try:
-        context = await build_generation_context(
-            session, profile=profile, brand_id=tenant.brand_id
-        )
+        context = await build_generation_context(session, profile=profile, brand_id=tenant.brand_id)
     except Exception:
         context = None
 
@@ -143,11 +209,13 @@ async def generate(
 
     # Phase 9.1 — Performance Intelligence tag derivation.
     strategy_text = " ".join(
-        v for v in [
+        v
+        for v in [
             getattr(strategy, "hook", None),
             getattr(strategy, "audience_angle", None),
             getattr(strategy, "why_it_works", None),
-        ] if isinstance(v, str)
+        ]
+        if isinstance(v, str)
     )
     tags = resolve_creative_tags(
         goal=payload.goal,
@@ -207,9 +275,7 @@ async def generate(
         session,
         tenant=tenant,
         action_type=(
-            ACTION_GENERATE_REEL
-            if payload.content_type == "reel"
-            else ACTION_GENERATE_CONTENT
+            ACTION_GENERATE_REEL if payload.content_type == "reel" else ACTION_GENERATE_CONTENT
         ),
         asset_id=row.id,
         model_used=get_settings().llm_default_model,
@@ -242,12 +308,13 @@ async def generate(
     from aicmo.modules.content import ops_service
 
     await ops_service.snapshot_version(
-        session, tenant=tenant, content=row, edit_source="ai",
+        session,
+        tenant=tenant,
+        content=row,
+        edit_source="ai",
         change_summary="Initial generation.",
     )
-    await session.commit()
-    await session.refresh(row)
-    return _to_response(row, landing_slug=landing_slug)
+    return row
 
 
 async def list_content(
@@ -269,9 +336,7 @@ async def list_content(
     if content_type:
         stmt = stmt.where(GeneratedContent.content_type == content_type)
     rows = (await session.execute(stmt)).scalars().all()
-    slugs = await _slug_lookup(
-        session, tenant.brand_id, [r.landing_page_id for r in rows]
-    )
+    slugs = await _slug_lookup(session, tenant.brand_id, [r.landing_page_id for r in rows])
     return [_to_response(r, landing_slug=slugs.get(r.landing_page_id)) for r in rows]
 
 

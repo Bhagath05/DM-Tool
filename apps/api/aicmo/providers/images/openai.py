@@ -19,6 +19,7 @@ import structlog
 from openai import AsyncOpenAI
 
 from aicmo.config import get_settings
+from aicmo.llm.idempotency import provider_idempotency_key
 from aicmo.providers.images.base import (
     AspectRatio,
     ImageProvider,
@@ -84,6 +85,16 @@ class OpenAIImageProvider(ImageProvider):
                 f"Strictly avoid: {request.negative_prompt}"
             )
 
+        # P0-4F.17A: inside a generation-job scope, send OpenAI's OFFICIAL
+        # `Idempotency-Key` header with a key STABLE across retries/restarts
+        # (keyed on the durable job id + the "image" operation, distinct from the
+        # job's LLM key). A re-run after a crash returns the original image rather
+        # than generating + charging again (within the retention window). Outside
+        # a job scope the key is None and the header is omitted.
+        idempotency_key = provider_idempotency_key("image")
+        extra_headers: dict[str, str] | None = None
+        if idempotency_key:
+            extra_headers = {"Idempotency-Key": idempotency_key}
         started = time.monotonic()
         # gpt-image-1 always returns base64; no `response_format` kwarg.
         resp = await self._client.images.generate(
@@ -92,6 +103,7 @@ class OpenAIImageProvider(ImageProvider):
             size=size,  # type: ignore[arg-type]
             quality=provider_quality,  # type: ignore[arg-type]
             n=1,
+            extra_headers=extra_headers,
         )
         latency_ms = int((time.monotonic() - started) * 1000)
 

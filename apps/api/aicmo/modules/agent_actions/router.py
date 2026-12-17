@@ -145,5 +145,8 @@ async def _decide(
         return await service.reject(session, tenant=tenant, approval_id=approval_id, reason=reason)
     except service.ApprovalNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval not found.") from exc
+    except service.SelfApprovalError as exc:
+        # G1 — separation of duties: the requester may not approve their own action.
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except service.ApprovalStateError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc

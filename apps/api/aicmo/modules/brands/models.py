@@ -6,8 +6,10 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     ForeignKey,
+    Index,
     String,
     Text,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -24,10 +26,27 @@ class Brand(Base, TimestampMixin):
     """
 
     __tablename__ = "brands"
+    # P0-4B — declare existing DB indexes (incl. partial-unique) alongside the
+    # existing check constraint (no schema change).
     __table_args__ = (
         CheckConstraint(
             "status IN ('active', 'archived', 'deleted')",
             name="ck_brands_status",
+        ),
+        Index("ix_brands_created_by_user_id", "created_by_user_id"),
+        Index("ix_brands_org_status", "organization_id", "status"),
+        Index(
+            "uq_brands_one_default_per_org",
+            "organization_id",
+            unique=True,
+            postgresql_where=text("(is_default = true)"),
+        ),
+        Index(
+            "uq_brands_org_slug_active",
+            "organization_id",
+            "slug",
+            unique=True,
+            postgresql_where=text("((status)::text <> 'deleted'::text)"),
         ),
     )
 

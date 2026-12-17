@@ -35,12 +35,24 @@ from aicmo.modules.visuals.templates import effective_tone
 from aicmo.tenancy.context import TenantContext
 
 
-async def generate(
+class VisualImageQuotaExhaustedError(Exception):
+    """Strict-visual job failure: the daily image-render cap was insufficient."""
+
+
+class VisualImageProviderFailedError(Exception):
+    """Strict-visual job failure: the image provider errored."""
+
+
+async def _resolve_profile_and_landing(
     session: AsyncSession,
     *,
     tenant: TenantContext,
     payload: GenerateVisualRequest,
-) -> GeneratedVisualResponse:
+) -> tuple[BusinessProfileResponse, str | None]:
+    """Cheap request-path validation (no LLM, no quota, no image). Raises HTTP
+    4xx on a missing profile (409), an off-brand platform (400), or a
+    bad/cross-tenant landing page (400). Shared by the sync path, the async
+    request-path validation, and the worker executor."""
     profile_row = await onboarding_service.get_profile_or_none(session, tenant.brand_id)
     if profile_row is None:
         raise HTTPException(
@@ -48,11 +60,6 @@ async def generate(
             detail="Complete business onboarding before generating visuals",
         )
     profile = BusinessProfileResponse.model_validate(profile_row)
-
-    # Phase 1 — soft usage gate (record-only until enforcement enabled).
-    await billing_live.enforce_quota(
-        session, organization_id=tenant.organization_id, kind="generation"
-    )
 
     if payload.platform not in profile.preferred_platforms:
         raise HTTPException(
@@ -70,7 +77,102 @@ async def generate(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Landing page not found or archived",
             )
+    return profile, landing_slug
 
+
+async def validate_generation_request(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    payload: GenerateVisualRequest,
+) -> None:
+    """P0-2C request-path pre-enqueue check: input + RBAC-scoped ownership + the
+    usage quota, BEFORE a job is enqueued."""
+    await _resolve_profile_and_landing(session, tenant=tenant, payload=payload)
+    await billing_live.enforce_quota(
+        session, organization_id=tenant.organization_id, kind="generation"
+    )
+
+
+async def execute_visual_generation(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    payload: GenerateVisualRequest,
+) -> tuple[uuid.UUID, dict]:
+    """P0-2C worker-path body. Re-validates ownership, does NOT re-run the quota
+    gate (enforced at the request) and does NOT commit — the generation-job
+    runner commits the visual + its renders + the metered charge + the job's
+    completion atomically.
+
+    STRICT image policy: for image-based types (ad_creative/carousel/thumbnail)
+    the render is mandatory and a failure fails the whole job (auto_render_visual
+    preflights the FULL carousel slide count against the daily cap before any
+    provider call, and renders all-or-nothing within this transaction). reel is
+    not an image type → no provider call, brief only. Returns (visual_id,
+    render_status)."""
+    profile, _landing = await _resolve_profile_and_landing(session, tenant=tenant, payload=payload)
+    row = await _generate_and_persist_brief(
+        session, tenant=tenant, payload=payload, profile=profile
+    )
+    try:
+        renders = await auto_render_visual(session, tenant=tenant, visual=row, profile=profile)
+    except HTTPException as exc:
+        # The daily-cap preflight (429) or a per-slide failure. Classify for the
+        # job's error_category; re-raise so the runner rolls everything back and
+        # ARQ applies its bounded retry budget — no partial visual/renders/charge.
+        if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+            raise VisualImageQuotaExhaustedError(
+                str(exc.detail) if exc.detail else "Daily image render limit reached."
+            ) from exc
+        raise VisualImageProviderFailedError("The image provider was unavailable.") from exc
+    except Exception as exc:
+        raise VisualImageProviderFailedError("The image provider was unavailable.") from exc
+
+    render_status = (
+        {"state": "rendered", "render_count": len(renders)}
+        if renders
+        else {"state": "brief_only"}  # reel
+    )
+    return row.id, render_status
+
+
+async def generate(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    payload: GenerateVisualRequest,
+) -> GeneratedVisualResponse:
+    """Synchronous generation — retained for internal callers (advisor
+    auto-execute, bundle generation). The HTTP endpoint is now asynchronous
+    (202 + job polling). The image render stays STRICT here and a render failure
+    raises raw (as before), preserving the existing internal-caller contract."""
+    profile, landing_slug = await _resolve_profile_and_landing(
+        session, tenant=tenant, payload=payload
+    )
+    await billing_live.enforce_quota(
+        session, organization_id=tenant.organization_id, kind="generation"
+    )
+    row = await _generate_and_persist_brief(
+        session, tenant=tenant, payload=payload, profile=profile
+    )
+    renders = await auto_render_visual(session, tenant=tenant, visual=row, profile=profile)
+    await session.commit()
+    await session.refresh(row)
+    return _to_response(row, landing_slug=landing_slug, renders=renders)
+
+
+async def _generate_and_persist_brief(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    payload: GenerateVisualRequest,
+    profile: BusinessProfileResponse,
+) -> GeneratedVisual:
+    """The LLM brief + all persistence (visual row, learning + audit records,
+    metered billing). Adds to ``session`` but does NOT render and does NOT
+    commit — the caller renders (strict) and owns the transaction so the visual,
+    its renders and its one metered charge commit atomically."""
     trend_row = await trends_service.get_report(session, tenant.brand_id)
     trend_analysis: TrendAnalysis | None = None
     trend_report_id: uuid.UUID | None = None
@@ -80,9 +182,7 @@ async def generate(
 
     context = None
     try:
-        context = await build_generation_context(
-            session, profile=profile, brand_id=tenant.brand_id
-        )
+        context = await build_generation_context(session, profile=profile, brand_id=tenant.brand_id)
     except Exception:
         context = None
 
@@ -101,11 +201,13 @@ async def generate(
     # generation inputs + strategy output. Never raises; missing
     # signals just leave columns NULL.
     strategy_text = " ".join(
-        v for v in [
+        v
+        for v in [
             getattr(strategy, "hook", None),
             getattr(strategy, "audience_angle", None),
             getattr(strategy, "why_it_works", None),
-        ] if isinstance(v, str)
+        ]
+        if isinstance(v, str)
     )
     tags = resolve_creative_tags(
         goal=payload.goal,
@@ -178,12 +280,7 @@ async def generate(
         metadata={"asset_type": "visual", "visual_type": payload.visual_type},
     )
     await session.flush()
-    renders = await auto_render_visual(
-        session, tenant=tenant, visual=row, profile=profile
-    )
-    await session.commit()
-    await session.refresh(row)
-    return _to_response(row, landing_slug=landing_slug, renders=renders)
+    return row
 
 
 async def list_visuals(

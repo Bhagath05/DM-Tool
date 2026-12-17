@@ -88,6 +88,13 @@ ORG_SCOPED_TABLES: tuple[str, ...] = (
     # Approval-gated consequential actions (Phase 4A) — org-scoped human-approval
     # gate for agent-proposed consequential tool calls.
     "agent_action_approvals",
+    # Atomic quota reservation (P0-4F.17E.3) — org-scoped capacity holds.
+    "quota_reservation",
+    # Creative-recommendation extension (P0-5C.1) — org-scoped consultant record
+    # linking a generation result to its AdvisorRecommendation.
+    "creative_recommendation",
+    # Notification delivery history (P0-6A) — org-scoped dispatcher records.
+    "notification_delivery",
     # (creative_format, objective_kind, layout_primitive are non-tenant
     #  catalogs — excluded, like `plan`.)
 )
@@ -231,6 +238,28 @@ async def set_request_context(
             "set_config('app.rls_bypass', 'off', true)"
         ),
         {"org": str(organization_id), "usr": str(user_uuid)},
+    )
+
+
+async def set_org_context(
+    session: AsyncSession, *, organization_id: uuid.UUID
+) -> None:
+    """Set ONLY the org GUC (transaction-local) + bypass OFF, for AUTHORIZED
+    per-organization maintenance/recovery writes (P0-4F.17D, closing F-8).
+
+    This is NOT a bypass — it scopes the maintenance write to exactly one org, so
+    org-scoped RLS policies still apply. Clears the user GUC so a reused session
+    cannot leak a prior caller's user identity. No-op when the flag is off.
+    """
+    if not _flag_on():
+        return
+    await session.execute(
+        text(
+            "SELECT set_config('app.current_org_id', :org, true), "
+            "set_config('app.current_user_id', '', true), "
+            "set_config('app.rls_bypass', 'off', true)"
+        ),
+        {"org": str(organization_id)},
     )
 
 

@@ -20,11 +20,15 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
+    desc,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
@@ -57,6 +61,16 @@ class CreativeFormat(Base):
 
 class CreativeProject(Base, TimestampMixin, TenantMixin):
     __tablename__ = "creative_project"
+    # P0-4B — declare existing DB FK (table-level, boundary rule) + indexes.
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["campaign_id"], ["campaign_plans.id"],
+            name="creative_project_campaign_id_fkey", ondelete="SET NULL",
+        ),
+        Index("ix_creative_project_brand_created", "brand_id", desc("created_at")),
+        Index("ix_creative_project_campaign_id", "campaign_id"),
+        Index("ix_creative_project_format_slug", "format_slug"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -88,6 +102,11 @@ class CreativeProject(Base, TimestampMixin, TenantMixin):
 
 class CreativeAsset(Base, TimestampMixin, TenantMixin):
     __tablename__ = "creative_asset"
+    # P0-4B — declare existing DB indexes (no schema change).
+    __table_args__ = (
+        Index("ix_creative_asset_brand_created", "brand_id", desc("created_at")),
+        Index("ix_creative_asset_project", "creative_project_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -115,6 +134,11 @@ class CreativeAsset(Base, TimestampMixin, TenantMixin):
 
 class CreativeVariant(Base, TimestampMixin, TenantMixin):
     __tablename__ = "creative_variant"
+    # P0-4B — declare existing DB indexes (no schema change).
+    __table_args__ = (
+        Index("ix_creative_variant_creative_asset_id", "creative_asset_id"),
+        Index("ix_creative_variant_creative_project_id", "creative_project_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     creative_project_id: Mapped[uuid.UUID] = mapped_column(
@@ -136,6 +160,11 @@ class CreativeCostEvent(Base, TenantMixin):
     `occurred_at` is the only time we care about."""
 
     __tablename__ = "creative_cost_event"
+    # P0-4B — declare existing DB indexes (no schema change).
+    __table_args__ = (
+        Index("ix_creative_cost_event_creative_project_id", "creative_project_id"),
+        Index("ix_creative_cost_org_time", "organization_id", desc("occurred_at")),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     creative_project_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -153,6 +182,15 @@ class CreativeCostEvent(Base, TenantMixin):
 
 class BrandKit(Base, TimestampMixin, TenantMixin):
     __tablename__ = "brand_kit"
+    # P0-4B — declare existing DB partial-unique index (no schema change).
+    __table_args__ = (
+        Index(
+            "uq_brand_kit_default",
+            "brand_id",
+            unique=True,
+            postgresql_where=text("(is_default = true)"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     logo_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -185,6 +223,10 @@ class CreativeTemplate(Base, TimestampMixin, TenantMixin):
 
 class CreativeExport(Base, TimestampMixin, TenantMixin):
     __tablename__ = "creative_export"
+    # P0-4B — declare existing DB index (no schema change).
+    __table_args__ = (
+        Index("ix_creative_export_creative_asset_id", "creative_asset_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     creative_asset_id: Mapped[uuid.UUID] = mapped_column(

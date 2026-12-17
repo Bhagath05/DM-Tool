@@ -14,7 +14,20 @@ import {
   type GenerateAdPayload,
   type GeneratedAd,
   type GenerationContext,
+  type ImageRenderStatus,
 } from "@/lib/api";
+
+/** Map the best-effort image-render outcome to a user notice (null = no notice). */
+function imageRenderNotice(status: ImageRenderStatus | null): string | null {
+  if (!status) return null;
+  if (status.state === "quota_exhausted") {
+    return "Your ad is ready, but today's image-render limit was reached — the image was skipped.";
+  }
+  if (status.state === "provider_failed") {
+    return "Your ad is ready, but the image couldn't be generated right now — the text was saved without an image.";
+  }
+  return null; // rendered / not_rendered → nothing to flag
+}
 import { useGenerationContext } from "@/lib/use-generation-context";
 
 import { AiRecommends, type RecommendedBrief } from "@/components/ai-recommends";
@@ -46,6 +59,7 @@ export function Studio() {
   const [result, setResult] = useState<GeneratedAd | null>(null);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [imageNotice, setImageNotice] = useState<string | null>(null);
   const [recent, setRecent] = useState<GeneratedAd[]>([]);
   // Phase 3.0 — inherit AI defaults.
   const ctx = useGenerationContext();
@@ -125,9 +139,14 @@ export function Studio() {
         audience_override: form.audience_override.trim() || undefined,
         landing_page_id: form.landing_page_id ?? undefined,
       };
+      setImageNotice(null);
       try {
-        const out = await api.ads.generate(payload);
-        setResult(out);
+        // P0-2B — ad generation runs on the worker: submit → poll → fetch.
+        // The `generating` spinner covers the async duration; the image is
+        // best-effort and its outcome is surfaced via `imageRender`.
+        const { ad, imageRender } = await api.ads.generateAndAwait(payload);
+        setResult(ad);
+        setImageNotice(imageRenderNotice(imageRender));
         loadRecent();
       } catch (e) {
         if (e instanceof ApiError && e.status === 409) {
@@ -278,6 +297,14 @@ export function Studio() {
           <Card>
             <CardContent className="pt-6 text-sm text-destructive">
               {error}
+            </CardContent>
+          </Card>
+        )}
+
+        {imageNotice && (
+          <Card>
+            <CardContent className="pt-6 text-sm text-muted-foreground">
+              {imageNotice}
             </CardContent>
           </Card>
         )}

@@ -233,6 +233,7 @@ async def record_usage(
     brand_id: uuid.UUID | None = None,
     metadata: dict[str, Any] | None = None,
     occurred_at: datetime | None = None,
+    generation_job_id: uuid.UUID | None = None,
 ) -> UsageEvent:
     """Single write path for usage. Future emitting services (CSV
     ingest, AI engine, etc.) call this function — never INSERT directly.
@@ -253,6 +254,7 @@ async def record_usage(
         quantity=quantity,
         event_metadata=metadata or {},
         occurred_at=occurred_at or datetime.now(timezone.utc),
+        generation_job_id=generation_job_id,
     )
     session.add(row)
     await session.flush()

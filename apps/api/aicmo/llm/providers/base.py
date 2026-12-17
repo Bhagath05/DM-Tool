@@ -25,6 +25,11 @@ class LLMResult[ResultT: BaseModel]:
     data: ResultT
     model: str
     usage: LLMUsage
+    # P0-4F.17D: the provider's response identifier (e.g. OpenAI/Anthropic
+    # `resp.id`), for the durable provider-operation ledger + reconciliation.
+    # None when the provider/endpoint supplies none (e.g. gpt-image-1, Ollama).
+    # NEVER the response body — an id only.
+    provider_reference: str | None = None
 
 
 class LLMProvider(Protocol):

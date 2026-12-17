@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import Boolean, ForeignKey, String
+from sqlalchemy import Boolean, ForeignKey, Index, String, desc, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -18,6 +18,26 @@ class GeneratedAd(Base, TimestampMixin, TenantMixin):
     """
 
     __tablename__ = "generated_ads"
+    # P0-4B — declare existing DB composite/partial indexes; drop redundant
+    # single-col brand_id index (composites lead with brand_id).
+    __table_args__ = (
+        Index("ix_generated_ads_brand_concept", "brand_id", "concept_family"),
+        Index("ix_generated_ads_brand_created", "brand_id", desc("created_at")),
+        Index("ix_generated_ads_brand_id_created_at", "brand_id", desc("created_at")),
+        Index(
+            "ix_generated_ads_brand_saved",
+            "brand_id",
+            desc("created_at"),
+            postgresql_where=text("is_saved"),
+        ),
+        Index("ix_generated_ads_brand_type", "brand_id", "ad_type"),
+        Index("ix_generated_ads_trend_report_id", "trend_report_id"),
+        Index("ix_generated_ads_user_created", "user_id", desc("created_at")),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4

@@ -136,22 +136,31 @@ jobs:
   # otherwise hide a regression.
   # ---------------------------------------------------------------
   tenant-invariants:
-    name: Tenant isolation + Business DNA PostgreSQL tests
+    name: Backend integration (tenancy, Business DNA, async generation)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: apps/api
-    # Isolated, ephemeral CI database credentials (the throwaway postgres
-    # service below — never a production database). DATABASE_URL drives the
-    # app session + Alembic; TEST_DATABASE_URL drives the test-harness engine
-    # (tests/_dbtest). The disposable CI password is supplied out-of-band via
-    # PGPASSWORD (libpq/psycopg reads it) so NO credential is embedded in the
-    # connection string — this keeps the secret scanner clean without an
-    # allowlist exception for a real-looking "user:pass@host" DSN.
+    # Isolated, ephemeral CI services (the throwaway postgres + redis below —
+    # never production). DATABASE_URL drives the app session + Alembic;
+    # TEST_DATABASE_URL drives the test-harness engine (tests/_dbtest). REDIS_URL
+    # drives the app/worker; TEST_REDIS_URL drives the real async integration
+    # tests (tests/generation and the strategist async case in tests/business_dna)
+    # — WITHOUT it those self-skip, hiding a regression in the real
+    # PostgreSQL + Redis/ARQ execution path. The disposable CI DB password is
+    # supplied out-of-band via PGPASSWORD (libpq/psycopg reads it) so NO
+    # credential is embedded in a connection string — this keeps the secret
+    # scanner clean without an allowlist exception for a real-looking
+    # "user:pass@host" DSN. Redis needs no auth in CI, so its URL carries no
+    # secret. JOBS_ENABLED keeps the async job path active for the worker tests.
     env:
       DATABASE_URL: postgresql+psycopg://aicmo@localhost:5432/aicmo
       TEST_DATABASE_URL: postgresql+psycopg://aicmo@localhost:5432/aicmo
       PGPASSWORD: aicmo
+      REDIS_URL: redis://localhost:6379/0
+      TEST_REDIS_URL: redis://localhost:6379/15
+      JOBS_ENABLED: "true"
       AUTH_MODE: demo
       API_ENV: development
     services:
@@ -167,6 +176,17 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      # Ephemeral Redis for the ARQ queue. GitHub Actions gates the job's steps
+      # on this health check (redis-cli ping), so no manual wait/sleep is needed.
+      # No persistence (default) — each run starts clean.
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -178,7 +198,52 @@ jobs:
         run: uv sync --frozen
       - name: Apply Alembic migrations to the clean CI database
         run: uv run alembic upgrade head
-      - name: Run tenancy invariants
-        run: uv run pytest tests/tenancy/ -v
-      - name: Run Business DNA PostgreSQL-backed tests
-        run: uv run pytest tests/business_dna/ -v
+      - name: Backend integration suites (PostgreSQL + Redis/ARQ)
+        # One session over every PG/Redis-gated suite with the migrated DB and a
+        # live Redis in place, so the real async generation path (202 -> ARQ
+        # worker -> job status) EXECUTES instead of self-skipping. Model
+        # registration, tenant-isolation invariants, Business DNA, the five
+        # generation workflows, the ARQ queue harness and the security unit
+        # tests. JUnit XML feeds the skip-guard and the uploaded artifact.
+        run: >-
+          uv run pytest
+          tests/db/test_model_registration_complete.py
+          tests/tenancy
+          tests/business_dna
+          tests/generation
+          tests/queue
+          tests/security
+          -v --junitxml=backend-junit.xml
+      - name: Assert the strategist async test executed (fail if skipped)
+        # A skipped async integration test must NOT count as success: without
+        # Redis/PG it would self-skip and silently hide a regression in the real
+        # execution path. Fail the job unless it ran AND passed. Runs even if the
+        # suite step failed, so the diagnostic is always emitted.
+        if: ${{ always() }}
+        run: |
+          uv run python - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          name = "test_strategist_generate_tenant_isolation_real_pg"
+          hit = None
+          try:
+              root = ET.parse("backend-junit.xml").getroot()
+          except FileNotFoundError:
+              print("::error::backend-junit.xml missing — the test suite did not run"); sys.exit(1)
+          for tc in root.iter("testcase"):
+              if name in tc.get("name", ""):
+                  hit = tc
+          if hit is None:
+              print(f"::error::{name} not found in the JUnit report"); sys.exit(1)
+          if hit.find("skipped") is not None:
+              print(f"::error::{name} SKIPPED — PostgreSQL/Redis not wired in CI"); sys.exit(1)
+          if hit.find("failure") is not None or hit.find("error") is not None:
+              print(f"::error::{name} did not pass"); sys.exit(1)
+          print(f"OK: {name} executed and passed")
+          PY
+      - name: Upload backend test report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-junit
+          path: apps/api/backend-junit.xml
+          if-no-files-found: warn

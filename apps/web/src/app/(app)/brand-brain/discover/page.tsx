@@ -367,7 +367,7 @@ export default function DiscoverPage() {
           <SectionHeading
             eyebrow="Here's what we found"
             heading="We've learned about your business"
-            description="Have a quick read. Change anything that isn't right — then we'll save it as your Brand Brain."
+            description="Have a quick read. Change anything that isn't right — then we'll save it as your Business Brain."
             size="lg"
           />
 
@@ -545,13 +545,13 @@ function Timeline({ run }: { run: DiscoveryRun | null }) {
   const steps: { key: DiscoveryStage; label: string }[] = isScratch
     ? [
         { key: "queued", label: "Getting ready" },
-        { key: "building", label: "Building your Brand Brain" },
+        { key: "building", label: "Building your Business Brain" },
       ]
     : [
         { key: "queued", label: "Getting ready" },
         { key: "reading", label: "Reading your website" },
         { key: "understanding", label: "Finding your products and customers" },
-        { key: "building", label: "Building your Brand Brain" },
+        { key: "building", label: "Building your Business Brain" },
       ];
   const current = STAGE_ORDER.indexOf(stage);
 

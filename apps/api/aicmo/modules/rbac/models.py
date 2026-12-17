@@ -7,10 +7,12 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
     func,
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -33,6 +35,22 @@ class Role(Base, TimestampMixin):
     """
 
     __tablename__ = "roles"
+    # P0-4B — declare existing DB partial-unique indexes (no schema change).
+    __table_args__ = (
+        Index(
+            "uq_roles_org_slug",
+            "organization_id",
+            "slug",
+            unique=True,
+            postgresql_where=text("(organization_id IS NOT NULL)"),
+        ),
+        Index(
+            "uq_roles_system_slug",
+            "slug",
+            unique=True,
+            postgresql_where=text("(organization_id IS NULL)"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -59,8 +77,10 @@ class Permission(Base):
     """
 
     __tablename__ = "permissions"
+    # P0-4B — declare existing DB index alongside existing constraint.
     __table_args__ = (
         UniqueConstraint("slug", name="uq_permissions_slug"),
+        Index("ix_permissions_category", "category"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -79,6 +99,10 @@ class RolePermission(Base):
     """Many-to-many. Composite primary key on (role_id, permission_id)."""
 
     __tablename__ = "role_permissions"
+    # P0-4B — declare existing DB index (no schema change).
+    __table_args__ = (
+        Index("ix_role_permissions_permission_id", "permission_id"),
+    )
 
     role_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

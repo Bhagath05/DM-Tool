@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from typing import Literal
 
-from sqlalchemy import String, Text
+from sqlalchemy import ForeignKey, Index, String, Text, UniqueConstraint, desc
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -17,11 +17,22 @@ class BusinessProfile(Base, TimestampMixin, TenantMixin):
     module (trends, content, ads, analytics)."""
 
     __tablename__ = "business_profiles"
+    # P0-4B — declare existing DB objects (composite index + split user_id's
+    # unique index into a non-unique Index + a named UniqueConstraint); drop
+    # the redundant single-col brand_id index (composite leads with brand_id).
+    __table_args__ = (
+        Index("ix_business_profiles_brand_id_created_at", "brand_id", desc("created_at")),
+        Index("ix_business_profiles_user_id", "user_id"),
+        UniqueConstraint("user_id", name="uq_business_profiles_user_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
-    user_id: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(String(255))
 
     business_name: Mapped[str] = mapped_column(String(255))
     website: Mapped[str | None] = mapped_column(String(512), nullable=True)

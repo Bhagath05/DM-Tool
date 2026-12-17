@@ -8,7 +8,13 @@ from fastapi import HTTPException, status
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aicmo.config import get_settings
 from aicmo.distribution.url_builder import maybe_share_url
+from aicmo.modules.ai_audit.service import (
+    ACTION_GENERATE_CAMPAIGN,
+    record_ai_generation,
+)
+from aicmo.modules.billing import billing_live
 from aicmo.modules.campaigns.generator import (
     CampaignDayCountMismatch,
     generate_campaign,
@@ -19,14 +25,9 @@ from aicmo.modules.campaigns.schemas import (
     CampaignPlanResponse,
     GenerateCampaignRequest,
 )
-from aicmo.config import get_settings
-from aicmo.modules.ai_audit.service import (
-    ACTION_GENERATE_CAMPAIGN,
-    record_ai_generation,
-)
-from aicmo.modules.billing import billing_live
 from aicmo.modules.campaigns.templates import effective_tone
 from aicmo.modules.context.builder import build_generation_context
+from aicmo.modules.generation.service import TerminalGenerationError
 from aicmo.modules.landing_pages import service as landing_pages_service
 from aicmo.modules.onboarding import service as onboarding_service
 from aicmo.modules.onboarding.schemas import BusinessProfileResponse
@@ -35,12 +36,23 @@ from aicmo.modules.trends.schemas import TrendAnalysis
 from aicmo.tenancy.context import TenantContext
 
 
-async def generate(
+class CampaignPlanIncompleteError(TerminalGenerationError):
+    """The model returned a plan whose day count doesn't match the requested
+    duration (``CampaignDayCountMismatch``). On the worker path this is a
+    DETERMINISTIC, user-facing failure — regenerating is the user's call — so it
+    is terminal: the job fails WITHOUT an automatic ARQ retry (the LLM runs
+    exactly once). The synchronous path keeps returning HTTP 502 unchanged."""
+
+
+async def _resolve_profile_and_landing(
     session: AsyncSession,
     *,
     tenant: TenantContext,
     payload: GenerateCampaignRequest,
-) -> CampaignPlanResponse:
+) -> tuple[BusinessProfileResponse, str | None]:
+    """Shared validation for both the request path and the worker path: business
+    profile (409), platforms ⊂ preferred (400), and landing-page ownership (400).
+    Returns (profile, landing_slug)."""
     profile_row = await onboarding_service.get_profile_or_none(session, tenant.brand_id)
     if profile_row is None:
         raise HTTPException(
@@ -48,11 +60,6 @@ async def generate(
             detail="Complete business onboarding before planning campaigns",
         )
     profile = BusinessProfileResponse.model_validate(profile_row)
-
-    # Phase 1 — soft usage gate (record-only until enforcement enabled).
-    await billing_live.enforce_quota(
-        session, organization_id=tenant.organization_id, kind="campaign"
-    )
 
     invalid = [p for p in payload.platforms if p not in profile.preferred_platforms]
     if invalid:
@@ -71,7 +78,92 @@ async def generate(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Landing page not found or archived",
             )
+    return profile, landing_slug
 
+
+async def validate_generation_request(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    payload: GenerateCampaignRequest,
+) -> None:
+    """Full request-path pre-enqueue check (P0-2D): RBAC-scoped ownership +
+    input validation + the usage quota. Runs BEFORE a job is enqueued so an
+    invalid or over-quota request fails fast with the same 4xx it always did —
+    never a queued job that can't succeed."""
+    await _resolve_profile_and_landing(session, tenant=tenant, payload=payload)
+    # Phase 1 — soft usage gate (record-only until enforcement enabled).
+    await billing_live.enforce_quota(
+        session, organization_id=tenant.organization_id, kind="campaign"
+    )
+
+
+async def execute_campaign_generation(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    payload: GenerateCampaignRequest,
+) -> uuid.UUID:
+    """Worker-path body (P0-2D): the single LLM call + persistence. Re-validates
+    ownership (the request may have changed since enqueue) but does NOT re-run
+    the quota gate (enforced at the request) and does NOT commit — the
+    generation-job runner commits the plan + its audit + its metered charge +
+    the job's completion atomically. Returns the created campaign id.
+
+    A day-count mismatch is re-raised as a terminal error so the worker fails the
+    job without an automatic retry (the LLM is called exactly once)."""
+    profile, _landing_slug = await _resolve_profile_and_landing(
+        session, tenant=tenant, payload=payload
+    )
+    try:
+        row = await _run_generation(session, tenant=tenant, payload=payload, profile=profile)
+    except CampaignDayCountMismatch as e:
+        raise CampaignPlanIncompleteError(
+            f"AI returned an incomplete plan ({e}). Regenerate to try again."
+        ) from e
+    return row.id
+
+
+async def generate(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    payload: GenerateCampaignRequest,
+) -> CampaignPlanResponse:
+    """Synchronous generation — retained for internal callers (bundle
+    generation). The HTTP endpoint is now asynchronous (202 + job polling);
+    see router + the generation module."""
+    profile, landing_slug = await _resolve_profile_and_landing(
+        session, tenant=tenant, payload=payload
+    )
+    # Phase 1 — soft usage gate (record-only until enforcement enabled).
+    await billing_live.enforce_quota(
+        session, organization_id=tenant.organization_id, kind="campaign"
+    )
+    try:
+        row = await _run_generation(session, tenant=tenant, payload=payload, profile=profile)
+    except CampaignDayCountMismatch as e:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"AI returned an incomplete plan ({e}). Regenerate to try again.",
+        ) from e
+    await session.commit()
+    await session.refresh(row)
+    return _to_response(row, landing_slug=landing_slug)
+
+
+async def _run_generation(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    payload: GenerateCampaignRequest,
+    profile: BusinessProfileResponse,
+) -> CampaignPlan:
+    """The single LLM call + all persistence (campaign row, AI-audit record,
+    metered billing). Adds to ``session`` but does NOT commit — the caller owns
+    the transaction so the plan, its metered charge, and (async) the job's
+    completion commit atomically. Raises ``CampaignDayCountMismatch`` on an
+    incomplete plan; the caller maps it (sync → 502, worker → terminal)."""
     trend_row = await trends_service.get_report(session, tenant.brand_id)
     trend_analysis: TrendAnalysis | None = None
     trend_report_id: uuid.UUID | None = None
@@ -87,23 +179,17 @@ async def generate(
     except Exception:  # noqa: BLE001
         context = None
 
-    try:
-        strategy_envelope, days, _in_tok, _out_tok = await generate_campaign(
-            campaign_type=payload.campaign_type,
-            duration_days=payload.duration_days,
-            platforms=payload.platforms,
-            goal=payload.goal,
-            tone_override=payload.tone,
-            audience_override=payload.audience_override,
-            profile=profile,
-            trend_analysis=trend_analysis,
-            context=context,
-        )
-    except CampaignDayCountMismatch as e:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"AI returned an incomplete plan ({e}). Regenerate to try again.",
-        ) from e
+    strategy_envelope, days, _in_tok, _out_tok = await generate_campaign(
+        campaign_type=payload.campaign_type,
+        duration_days=payload.duration_days,
+        platforms=payload.platforms,
+        goal=payload.goal,
+        tone_override=payload.tone,
+        audience_override=payload.audience_override,
+        profile=profile,
+        trend_analysis=trend_analysis,
+        context=context,
+    )
 
     row = CampaignPlan(
         id=uuid.uuid4(),
@@ -144,9 +230,7 @@ async def generate(
         brand_id=tenant.brand_id,
         metadata={"campaign_type": payload.campaign_type},
     )
-    await session.commit()
-    await session.refresh(row)
-    return _to_response(row, landing_slug=landing_slug)
+    return row
 
 
 async def list_campaigns(

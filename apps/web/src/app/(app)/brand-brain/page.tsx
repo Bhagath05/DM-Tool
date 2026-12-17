@@ -98,7 +98,7 @@ export default function BrandBrainPage() {
       setProfile(p);
       if (p) setDraft(toDraft(p));
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Couldn't load your Brand Brain.");
+      setError(e instanceof Error ? e.message : "Couldn't load your Business Brain.");
       setProfile(null);
     }
   }, []);
@@ -173,7 +173,7 @@ export default function BrandBrainPage() {
     <div className="mx-auto flex max-w-4xl flex-col gap-6" data-testid="brand-brain">
       <BrainTabs active="business" />
       <SectionHeading
-        eyebrow="Brand Brain"
+        eyebrow="Business Brain"
         heading="Everything your AI marketer knows about you"
         description="Every post, ad, blog and design is built from this. The more complete and accurate it is, the more on-brand your marketing becomes."
         size="lg"
@@ -333,7 +333,7 @@ function CompletenessBar({ score }: { score: number }) {
   return (
     <div className="rounded-lg border border-border p-3">
       <div className="mb-1.5 flex items-center justify-between text-xs">
-        <span className="font-medium">Brand Brain completeness</span>
+        <span className="font-medium">Business Brain completeness</span>
         <span className="text-muted-foreground">{score}%</span>
       </div>
       <div className="h-2 overflow-hidden rounded-full bg-muted">

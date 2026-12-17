@@ -67,6 +67,56 @@ async def get_matrix(
     return PreferenceMatrix(cells=list(_materialise(stored)))
 
 
+async def is_channel_enabled(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    organization_id: uuid.UUID,
+    category: str,
+    channel: str,
+) -> bool:
+    """Resolve a SINGLE (category, channel) preference for a user — the same
+    overlay the matrix uses (stored row → code default), with locked cells always
+    enabled. Used by the dispatcher (P0-6A) to decide whether to deliver. Unknown
+    (category, channel) pairs resolve to False (never deliver an unknown cell)."""
+    if category not in catalog.all_category_ids() or channel not in catalog.all_channel_ids():
+        return False
+    if catalog.is_locked(category, channel):
+        return True
+    stored = await _load_stored(session, user_id=user_id, organization_id=organization_id)
+    row = stored.get((category, channel))
+    return row.enabled if row is not None else catalog.default_for(category, channel)
+
+
+# P0-6A — the proactive weekly brief rides the existing (weekly_digest, email)
+# preference cell; pause/resume are thin, auditable wrappers over it (no new
+# state), so the scheduler's dispatcher honors them automatically.
+BRIEF_CATEGORY = "weekly_digest"
+BRIEF_CHANNEL = "email"
+
+
+async def weekly_brief_paused(
+    session: AsyncSession, *, user_id: uuid.UUID, organization_id: uuid.UUID
+) -> bool:
+    """True iff the user's proactive weekly brief is paused (preference off)."""
+    return not await is_channel_enabled(
+        session, user_id=user_id, organization_id=organization_id,
+        category=BRIEF_CATEGORY, channel=BRIEF_CHANNEL,
+    )
+
+
+async def set_weekly_brief_paused(
+    session: AsyncSession, *, user_id: uuid.UUID, organization_id: uuid.UUID, paused: bool
+) -> bool:
+    """Pause (paused=True → preference off) or resume (paused=False → on) the
+    proactive weekly brief. Returns the resulting paused state."""
+    await upsert_preferences(
+        session, user_id=user_id, organization_id=organization_id,
+        updates=[PreferenceUpdate(category=BRIEF_CATEGORY, channel=BRIEF_CHANNEL, enabled=not paused)],
+    )
+    return await weekly_brief_paused(session, user_id=user_id, organization_id=organization_id)
+
+
 async def upsert_preferences(
     session: AsyncSession,
     *,
