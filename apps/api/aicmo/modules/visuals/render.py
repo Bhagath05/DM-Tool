@@ -424,7 +424,10 @@ async def _render_single_png(
         mime_type=result.mime_type,
         width=result.width,
         height=result.height,
-        cost_cents=result.cost_cents,
+        # cost_cents is NOT NULL here; a token-priced model reports no derivable
+        # cents (None) → store 0 for this legacy daily-cap column (real usage is
+        # captured upstream).
+        cost_cents=result.cost_cents or 0,
         latency_ms=result.latency_ms,
         slide_index=slide_index,
     )

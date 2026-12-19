@@ -49,13 +49,17 @@ class ImageRenderResult:
     height: int
     # Provider-side identifier of the generation, if any. Lets us audit/refund.
     provider_image_id: str | None
-    # USD cents the provider call cost. Best-effort estimate when the API
-    # doesn't return billing info — fine for daily-cap tracking.
-    cost_cents: int
+    # USD cents the provider call cost. None when the price cannot be derived from
+    # trusted data (e.g. a token-priced model whose per-token rate is not
+    # configured) — we never fabricate a cost. Callers treat None as "unknown".
+    cost_cents: int | None
     # Round-trip latency in milliseconds. Useful for ops.
     latency_ms: int
     # Provider name for the storage row.
     provider_name: str
+    # Real token usage reported inline by the provider (trusted usage data for
+    # token-priced models, e.g. gpt-image-2.x). None when the provider returns none.
+    usage_tokens: int | None = None
 
 
 class ImageProvider(ABC):

@@ -30,7 +30,7 @@ def _clear_settings():
 def test_openai_hidden_without_key(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "")
     get_settings.cache_clear()
-    openai = next(model for model in catalog() if model.model_id == "gpt-image-1")
+    openai = next(model for model in catalog() if model.model_id == "gpt-image-2.6-sunburst")
     assert openai.available() is False
     assert available_for("image.generate") == []
 
@@ -39,9 +39,10 @@ def test_openai_available_with_key(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-a-real-key")
     get_settings.cache_clear()
     models = available_for("image.generate")
-    assert [model.model_id for model in models] == ["gpt-image-1"]
-    assert models[0].cost_cents == 4
-    assert models[0].cost_unit == "image"
+    assert [model.model_id for model in models] == ["gpt-image-2.6-sunburst"]
+    # Token-priced model with no configured flat rate → no fabricated estimate.
+    assert models[0].cost_cents is None
+    assert models[0].cost_unit is None
 
 
 def test_slideshow_and_veo_are_not_selectable(monkeypatch):
@@ -61,7 +62,7 @@ def test_auto_explains_single_model(monkeypatch):
     plan = plan_selection(
         mode="auto", task="image.generate", model_ids=None, aspect_ratio="1:1", resolution="standard"
     )
-    assert [model.model_id for model in plan.models] == ["gpt-image-1"]
+    assert [model.model_id for model in plan.models] == ["gpt-image-2.6-sunburst"]
     assert "only verified model" in plan.explanation
 
 
@@ -84,7 +85,7 @@ def test_compare_does_not_duplicate_the_only_model(monkeypatch):
     plan = plan_selection(
         mode="compare",
         task="image.generate",
-        model_ids=["gpt-image-1", "gpt-image-1"],
+        model_ids=["gpt-image-2.6-sunburst", "gpt-image-2.6-sunburst"],
         aspect_ratio="1:1",
         resolution="standard",
     )
@@ -132,7 +133,7 @@ async def test_job_is_tenant_scoped_and_records_cost(monkeypatch):
     from aicmo.modules.creative.gateway import service
 
     async def fake_generate(model, *, prompt, aspect_ratio, resolution):
-        assert model.model_id == "gpt-image-1"
+        assert model.model_id == "gpt-image-2.6-sunburst"
         return GenerationOutput(
             image_bytes=b"png",
             mime="image/png",
@@ -140,7 +141,7 @@ async def test_job_is_tenant_scoped_and_records_cost(monkeypatch):
             height=1024,
             cost_cents=4,
             duration_ms=12,
-            model="gpt-image-1",
+            model="gpt-image-2.6-sunburst",
             provider="openai",
         )
 
@@ -189,7 +190,7 @@ async def test_job_is_tenant_scoped_and_records_cost(monkeypatch):
         mode="compare",
         task="image.generate",
         prompt="a red shoe",
-        model_ids=["gpt-image-1", "gpt-image-1"],
+        model_ids=["gpt-image-2.6-sunburst", "gpt-image-2.6-sunburst"],
         aspect_ratio="1:1",
         resolution="standard",
     )
@@ -242,7 +243,7 @@ async def test_timeout_is_retried_then_reported(monkeypatch):
             raise AssertionError("should have timed out")
 
     monkeypatch.setattr(executor, "OpenAIImageGenProvider", lambda: Slow())
-    model = next(item for item in catalog() if item.model_id == "gpt-image-1")
+    model = next(item for item in catalog() if item.model_id == "gpt-image-2.6-sunburst")
     with pytest.raises(GenerationError, match="timed out"):
         await generate_image(model, prompt="shoe", aspect_ratio="1:1", resolution="standard")
     assert calls["n"] == 2
@@ -269,7 +270,7 @@ def _controlled_model(model_id: str, display_name: str) -> ModelCapability:
 
 def _controlled_models() -> list[ModelCapability]:
     return [
-        _controlled_model("gpt-image-1", "OpenAI Images"),
+        _controlled_model("gpt-image-2.6-sunburst", "OpenAI Images"),
         _controlled_model("test-image", "Test Image"),
     ]
 
@@ -283,11 +284,11 @@ def test_compare_runs_two_controlled_models_once_each(monkeypatch):
     plan = plan_selection(
         mode="compare",
         task="image.generate",
-        model_ids=["gpt-image-1", "test-image", "gpt-image-1"],
+        model_ids=["gpt-image-2.6-sunburst", "test-image", "gpt-image-2.6-sunburst"],
         aspect_ratio="1:1",
         resolution="standard",
     )
-    assert [model.model_id for model in plan.models] == ["gpt-image-1", "test-image"]
+    assert [model.model_id for model in plan.models] == ["gpt-image-2.6-sunburst", "test-image"]
     assert "Compare will run 2 models" in plan.explanation
     auto = plan_selection(
         mode="auto",
@@ -296,7 +297,7 @@ def test_compare_runs_two_controlled_models_once_each(monkeypatch):
         aspect_ratio="1:1",
         resolution="standard",
     )
-    assert auto.models[0].model_id == "gpt-image-1"
+    assert auto.models[0].model_id == "gpt-image-2.6-sunburst"
     assert "no quality ranking" in auto.explanation
 
 
@@ -307,7 +308,7 @@ def test_compare_rejects_an_unavailable_model(monkeypatch):
         plan_selection(
             mode="compare",
             task="image.generate",
-            model_ids=["gpt-image-1", "slideshow"],
+            model_ids=["gpt-image-2.6-sunburst", "slideshow"],
             aspect_ratio="1:1",
             resolution="standard",
         )
@@ -381,13 +382,13 @@ async def test_compare_records_each_model_success_and_failure(monkeypatch):
         mode="compare",
         task="image.generate",
         prompt="a red shoe sk-live-secret",
-        model_ids=["gpt-image-1", "test-image"],
+        model_ids=["gpt-image-2.6-sunburst", "test-image"],
         aspect_ratio="1:1",
         resolution="standard",
     )
     assert job.status == "partial"
     assert [row["status"] for row in job.results] == ["succeeded", "failed"]
-    assert job.results[0]["storage_key"].startswith(f"gateway/{brand}/{job.id}/gpt-image-1")
+    assert job.results[0]["storage_key"].startswith(f"gateway/{brand}/{job.id}/gpt-image-2.6-sunburst")
     assert job.results[1]["storage_key"] is None
     assert stored == [job.results[0]["storage_key"]]
     assert len(costs) == 1
@@ -412,7 +413,7 @@ async def test_provider_failure_is_not_retried(monkeypatch):
             raise RuntimeError("bad key sk-live-secret")
 
     monkeypatch.setattr(executor, "OpenAIImageGenProvider", lambda: Reject())
-    model = next(item for item in catalog() if item.model_id == "gpt-image-1")
+    model = next(item for item in catalog() if item.model_id == "gpt-image-2.6-sunburst")
     with pytest.raises(GenerationError, match="rejected"):
         await executor.generate_image(model, prompt="shoe", aspect_ratio="1:1", resolution="standard")
     assert calls["n"] == 1

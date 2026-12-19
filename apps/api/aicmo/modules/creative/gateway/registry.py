@@ -39,11 +39,6 @@ class ModelCapability:
         return self.verified and self.configured() and self.unavailable_reason is None
 
 
-# Published OpenAI Images list price already used by the existing adapter
-# for standard quality. None is used when a provider does not publish a price.
-_OPENAI_STANDARD_CENTS = 4
-
-
 def catalog() -> list[ModelCapability]:
     settings = get_settings()
     veo_reason = "Veo is not a verified adapter in CS-1."
@@ -52,17 +47,21 @@ def catalog() -> list[ModelCapability]:
     slideshow_reason = "Slideshow rendering is not a verified generative-video model."
     return [
         ModelCapability(
-            model_id="gpt-image-1",
+            # gpt-image-2.6-sunburst is OpenAI's current image model (gpt-image-1
+            # was shut down 2026-10-23). It is token-priced and reports usage
+            # inline, so we publish no flat per-image estimate (None) rather than
+            # a fabricated one — the real token usage is surfaced with the result.
+            model_id="gpt-image-2.6-sunburst",
             provider="openai",
             task="image.generate",
-            display_name="OpenAI Images",
+            display_name="OpenAI GPT Image 2.6 Sunburst",
             output_kind="generative_image",
             aspect_ratios=("1:1", "4:5", "9:16", "16:9"),
             resolutions=("standard",),
             max_duration_s=None,
             supports_reference_image=False,
-            cost_cents=_OPENAI_STANDARD_CENTS,
-            cost_unit="image",
+            cost_cents=None,
+            cost_unit=None,
             verified=True,
             unavailable_reason=None if _openai_configured() else "OpenAI API key is not configured.",
         ),

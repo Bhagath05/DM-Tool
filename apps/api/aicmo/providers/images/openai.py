@@ -1,13 +1,16 @@
 """OpenAI Images provider.
 
-Uses `gpt-image-1` (current generation) which returns base64-encoded
-PNG directly — no extra HTTP fetch needed to grab the bytes, unlike
-DALL·E 3's URL response.
+Uses `gpt-image-2.6-sunburst` (current generation; `gpt-image-1` was shut down
+by OpenAI on 2026-10-23). GPT-image models always return base64-encoded images
+on `POST /v1/images/generations` — no extra HTTP fetch, and `response_format`
+is unsupported. `quality` accepts low|medium|high (we use medium/high); `size`
+accepts the standard enum values we map below.
 
-Cost model (as of 2026-05): roughly $0.04 per 1024×1024 standard image.
-We pin the cost to a constant per quality+size rather than parsing the
-response (the SDK doesn't surface billing inline). Adjust the constants
-if pricing shifts.
+Cost: gpt-image-2.x is TOKEN-priced and reports a real `usage` object inline.
+The official per-token price is not published in the Images API reference, so we
+do NOT fabricate a flat dollar cost — `cost_cents` is None (unknown) and we
+surface the trusted `usage_tokens` instead. Wire a per-token rate here when it
+is published to turn tokens into cents.
 """
 
 from __future__ import annotations
@@ -30,18 +33,15 @@ from aicmo.providers.images.base import (
 log = structlog.get_logger()
 
 
-# gpt-image-1 quality knob: low | medium | high | auto. We expose our own
-# internal `standard | hd` so callers don't depend on provider terminology;
-# the mapping below survives a provider swap. Costs are gpt-image-1 1024×1024
-# list pricing as of 2026 — recheck quarterly.
-_QUALITY_FOR_PROVIDER: dict[str, str] = {
-    "standard": "medium",  # ~$0.04
-    "hd": "high",  # ~$0.17
-}
+# GPT-image quality knob: low | medium | high are supported for GPT-image
+# models (xhigh/max are gpt-image-2.5-only; standard/hd are legacy). We expose
+# our own internal `standard | hd` so callers don't depend on provider
+# terminology; the mapping below survives a provider swap.
+_MODEL = "gpt-image-2.6-sunburst"
 
-_COST_CENTS_BY_QUALITY: dict[str, int] = {
-    "standard": 4,
-    "hd": 17,
+_QUALITY_FOR_PROVIDER: dict[str, str] = {
+    "standard": "medium",
+    "hd": "high",
 }
 
 # OpenAI Images currently accepts these explicit sizes only. We map our
@@ -96,9 +96,9 @@ class OpenAIImageProvider(ImageProvider):
         if idempotency_key:
             extra_headers = {"Idempotency-Key": idempotency_key}
         started = time.monotonic()
-        # gpt-image-1 always returns base64; no `response_format` kwarg.
+        # GPT-image models always return base64; `response_format` is unsupported.
         resp = await self._client.images.generate(
-            model="gpt-image-1",
+            model=_MODEL,
             prompt=prompt,
             size=size,  # type: ignore[arg-type]
             quality=provider_quality,  # type: ignore[arg-type]
@@ -115,13 +115,19 @@ class OpenAIImageProvider(ImageProvider):
         image_bytes = base64.b64decode(resp.data[0].b64_json)
         width, height = _dims(size)
 
+        # Trusted usage straight from the provider response (token-priced models).
+        usage = getattr(resp, "usage", None)
+        usage_tokens = getattr(usage, "total_tokens", None) if usage is not None else None
+
         log.info(
             "image_render.completed",
             provider="openai",
+            model=_MODEL,
             size=size,
             quality=provider_quality,
             latency_ms=latency_ms,
             bytes=len(image_bytes),
+            usage_tokens=usage_tokens,
         )
 
         return ImageRenderResult(
@@ -129,8 +135,11 @@ class OpenAIImageProvider(ImageProvider):
             mime_type="image/png",
             width=width,
             height=height,
-            provider_image_id=None,  # gpt-image-1 doesn't return a stable id
-            cost_cents=_COST_CENTS_BY_QUALITY[internal_quality],
+            provider_image_id=None,  # GPT-image models don't return a stable id
+            # Token-priced model, no configured per-token rate → cost is unknown
+            # (we never fabricate one); the trusted token usage is surfaced instead.
+            cost_cents=None,
             latency_ms=latency_ms,
             provider_name=self.name,
+            usage_tokens=usage_tokens,
         )

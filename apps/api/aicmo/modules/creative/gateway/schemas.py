@@ -39,6 +39,7 @@ class ModelResult(BaseModel):
     duration_ms: int | None = None
     cost_cents: int | None = None
     cost_unit: str | None = None
+    usage_tokens: int | None = None
     width: int | None = None
     height: int | None = None
     mime_type: str | None = None

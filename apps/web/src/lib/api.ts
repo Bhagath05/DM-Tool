@@ -85,6 +85,19 @@ const API_URL = (
   process.env.NEXT_PUBLIC_API_URL?.trim() || "http://localhost:8000"
 ).replace(/\/$/, "");
 
+/**
+ * Resolve a server-issued media path (e.g. a relative signed URL like
+ * `/api/v1/media/creative?...`) to an absolute URL on the API origin, so it
+ * loads in an <img> / link even when the web app and API are on different
+ * origins (dev: web :3001, API :8000). Absolute URLs (e.g. S3 presigned) and
+ * empty values pass through unchanged.
+ */
+export function mediaUrl(path: string | null | undefined): string | null {
+  if (!path) return null;
+  if (/^https?:\/\//i.test(path)) return path;
+  return `${API_URL}${path.startsWith("/") ? "" : "/"}${path}`;
+}
+
 export interface HealthResponse {
   status: string;
   env: string;
@@ -5380,6 +5393,7 @@ export interface GatewayModelResult {
   duration_ms: number | null;
   cost_cents: number | null;
   cost_unit: string | null;
+  usage_tokens: number | null;
   width: number | null;
   height: number | null;
   mime_type: string | null;

@@ -116,8 +116,9 @@ class ImageGenResult:
     seed: int | None
     width: int | None
     height: int | None
-    cost_cents: int
+    cost_cents: int | None
     duration_ms: int
+    usage_tokens: int | None = None
 
 
 class ImageGenProvider(Protocol):
@@ -166,10 +167,11 @@ class OpenAIImageGenProvider:
         return ImageGenResult(
             image_bytes=result.image_bytes, mime=result.mime_type,
             provider=result.provider_name,
-            model=getattr(result, "model", None) or "gpt-image-1",
+            model=getattr(result, "model", None) or "gpt-image-2.6-sunburst",
             seed=request.seed, width=result.width, height=result.height,
             cost_cents=result.cost_cents,
             duration_ms=result.latency_ms or elapsed_ms,
+            usage_tokens=getattr(result, "usage_tokens", None),
         )
 
 

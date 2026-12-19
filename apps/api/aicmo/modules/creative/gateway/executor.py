@@ -26,6 +26,7 @@ class GenerationOutput:
     duration_ms: int
     model: str
     provider: str
+    usage_tokens: int | None = None
 
 
 def _safe_error(exc: Exception) -> str:
@@ -44,7 +45,7 @@ async def generate_image(
     resolution: str | None,
 ) -> GenerationOutput:
     del resolution
-    if model.provider != "openai" or model.model_id != "gpt-image-1":
+    if model.provider != "openai" or model.model_id != "gpt-image-2.6-sunburst":
         raise GenerationError("No server-side executor is registered for that model.")
     provider = OpenAIImageGenProvider()
     request = ImageGenRequest(prompt=prompt, aspect=aspect_ratio)
@@ -61,6 +62,7 @@ async def generate_image(
                 duration_ms=result.duration_ms,
                 model=result.model or model.model_id,
                 provider=result.provider or model.provider,
+                usage_tokens=getattr(result, "usage_tokens", None),
             )
         except TimeoutError:
             last_error = "The image provider timed out."
