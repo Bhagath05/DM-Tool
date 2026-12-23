@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import ForeignKey, Index, Integer, String, Text
+from sqlalchemy import ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -19,6 +19,17 @@ class CreativeGenerationJob(Base, TimestampMixin, TenantMixin):
     # default-named single-col brand_id index via the override below.
     __table_args__ = (
         Index("ix_creative_generation_job_brand", "brand_id"),
+        # CS-4.1b.1 (migration 0093) — request idempotency. No status predicate on
+        # purpose: a key bound to a job in ANY lifecycle state can never start a
+        # second (paid) job.
+        Index(
+            "uq_creative_generation_job_idem",
+            "organization_id",
+            "brand_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
     )
 
     brand_id: Mapped[uuid.UUID] = mapped_column(
@@ -36,3 +47,9 @@ class CreativeGenerationJob(Base, TimestampMixin, TenantMixin):
     results: Mapped[list[Any]] = mapped_column(JSONB, server_default="[]")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     attempt_count: Mapped[int] = mapped_column(Integer, server_default="0")
+    # CS-4.1b.1 — declared only; not read or written until CS-4.1b.3. NULL means a
+    # keyless (pre-CS-4.1b) request.
+    idempotency_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # Versioned one-way SHA-256 of the canonical request (e.g. "v1:<hex>"), never
+    # raw prompt text.
+    request_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
