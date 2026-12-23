@@ -34,7 +34,13 @@ class GenerateRequest(BaseModel):
 class ModelResult(BaseModel):
     model_id: str
     provider: str
+    # running | pending (generated, not yet saved) | succeeded | failed |
+    # unknown (the provider may have generated + billed; never auto-retried).
     status: str
+    # CS-4.1a internal lifecycle, exposed so provider success, storage and
+    # accounting are separately observable. None on rows written before CS-4.1a.
+    phase: str | None = None
+    accounting: str | None = None
     error: str | None = None
     duration_ms: int | None = None
     cost_cents: int | None = None

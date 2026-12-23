@@ -178,7 +178,7 @@ async def test_job_is_tenant_scoped_and_records_cost(monkeypatch):
         async def commit(self):
             return None
 
-        async def refresh(self, obj):
+        async def refresh(self, obj, **_kwargs):  # CS-4.1a: phases lock via with_for_update
             return None
 
     org = uuid.uuid4()
@@ -225,11 +225,17 @@ def test_routes_require_content_permissions():
 
 
 @pytest.mark.asyncio
-async def test_timeout_is_retried_then_reported(monkeypatch):
+async def test_timeout_is_not_retried_and_reported_unknown(monkeypatch):
+    # CS-4.1a: a timed-out request may still have generated (and billed) an
+    # image, so it is reported as an UNKNOWN outcome and never re-sent. (Pre-CS-4.1a
+    # this test pinned a second attempt — the exact unsafe behaviour removed here.)
     import asyncio
 
     from aicmo.modules.creative.gateway import executor
-    from aicmo.modules.creative.gateway.executor import GenerationError, generate_image
+    from aicmo.modules.creative.gateway.executor import (
+        GenerationOutcomeUnknownError,
+        generate_image,
+    )
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-a-real-key")
     get_settings.cache_clear()
@@ -244,9 +250,9 @@ async def test_timeout_is_retried_then_reported(monkeypatch):
 
     monkeypatch.setattr(executor, "OpenAIImageGenProvider", lambda: Slow())
     model = next(item for item in catalog() if item.model_id == "gpt-image-2.6-sunburst")
-    with pytest.raises(GenerationError, match="timed out"):
+    with pytest.raises(GenerationOutcomeUnknownError, match="timed out"):
         await generate_image(model, prompt="shoe", aspect_ratio="1:1", resolution="standard")
-    assert calls["n"] == 2
+    assert calls["n"] == 1
 
 
 def _controlled_model(model_id: str, display_name: str) -> ModelCapability:
@@ -370,7 +376,7 @@ async def test_compare_records_each_model_success_and_failure(monkeypatch):
         async def commit(self):
             return None
 
-        async def refresh(self, obj):
+        async def refresh(self, obj, **_kwargs):  # CS-4.1a: phases lock via with_for_update
             return None
 
     brand = uuid.uuid4()

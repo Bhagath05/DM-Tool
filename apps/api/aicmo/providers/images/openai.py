@@ -16,6 +16,7 @@ is published to turn tokens into cents.
 from __future__ import annotations
 
 import base64
+import binascii
 import time
 
 import structlog
@@ -28,6 +29,7 @@ from aicmo.providers.images.base import (
     ImageProvider,
     ImageRenderRequest,
     ImageRenderResult,
+    ImageResultUnusableError,
 )
 
 log = structlog.get_logger()
@@ -85,19 +87,25 @@ class OpenAIImageProvider(ImageProvider):
                 f"Strictly avoid: {request.negative_prompt}"
             )
 
-        # P0-4F.17A: inside a generation-job scope, send OpenAI's OFFICIAL
-        # `Idempotency-Key` header with a key STABLE across retries/restarts
-        # (keyed on the durable job id + the "image" operation, distinct from the
-        # job's LLM key). A re-run after a crash returns the original image rather
-        # than generating + charging again (within the retention window). Outside
-        # a job scope the key is None and the header is omitted.
+        # P0-4F.17A: inside a generation scope, send an `Idempotency-Key` header
+        # with a key STABLE across retries/restarts (derived from the durable job
+        # id + the "image" operation). OpenAI does NOT officially document
+        # idempotency for the Images endpoint (P0-4F.17B / CS-4.1a: UNCONFIRMED),
+        # so the header MAY dedup but carries NO guarantee — correctness must not
+        # rely on it. Outside a scope the key is None and the header is omitted.
         idempotency_key = provider_idempotency_key("image")
         extra_headers: dict[str, str] | None = None
         if idempotency_key:
             extra_headers = {"Idempotency-Key": idempotency_key}
+        # The SDK silently re-sends timed-out / 408 / 409 / 429 / 5xx requests by
+        # default. A caller with its own conservative retry policy passes 0 so no
+        # physical request is re-sent behind its back.
+        client = self._client
+        if request.provider_max_retries is not None:
+            client = client.with_options(max_retries=request.provider_max_retries)
         started = time.monotonic()
         # GPT-image models always return base64; `response_format` is unsupported.
-        resp = await self._client.images.generate(
+        resp = await client.images.generate(
             model=_MODEL,
             prompt=prompt,
             size=size,  # type: ignore[arg-type]
@@ -107,17 +115,26 @@ class OpenAIImageProvider(ImageProvider):
         )
         latency_ms = int((time.monotonic() - started) * 1000)
 
-        if not resp.data or not resp.data[0].b64_json:
-            raise RuntimeError(
-                "OpenAI Images returned no image data — check API quota / content filters."
-            )
-
-        image_bytes = base64.b64decode(resp.data[0].b64_json)
-        width, height = _dims(size)
-
         # Trusted usage straight from the provider response (token-priced models).
+        # Read BEFORE validating the payload so an unusable-but-billed response
+        # still reports its usage.
         usage = getattr(resp, "usage", None)
         usage_tokens = getattr(usage, "total_tokens", None) if usage is not None else None
+        provider_request_id = getattr(resp, "_request_id", None)
+
+        if not resp.data or not resp.data[0].b64_json:
+            raise ImageResultUnusableError(
+                "OpenAI Images returned no image data — check API quota / content filters.",
+                usage_tokens=usage_tokens,
+            )
+        try:
+            image_bytes = base64.b64decode(resp.data[0].b64_json)
+        except (binascii.Error, ValueError) as exc:
+            raise ImageResultUnusableError(
+                "OpenAI Images returned undecodable image data.",
+                usage_tokens=usage_tokens,
+            ) from exc
+        width, height = _dims(size)
 
         log.info(
             "image_render.completed",
@@ -142,4 +159,5 @@ class OpenAIImageProvider(ImageProvider):
             latency_ms=latency_ms,
             provider_name=self.name,
             usage_tokens=usage_tokens,
+            provider_request_id=provider_request_id,
         )

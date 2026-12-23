@@ -162,6 +162,19 @@ async def monitor_system_cron(ctx: dict) -> dict:
     except Exception as e:  # maintenance sweep never fails the health report
         log.warning("provider_ops.sweep_failed", error=str(e)[:200])
 
+    # CS-4.1a — creative-gateway recovery: settle abandoned in-flight operations
+    # (status only) and retry due storage/accounting from durably captured
+    # results. Bounded batch, per-org authorized context, NEVER calls the image
+    # provider. Best-effort; never fails the health report.
+    try:
+        from aicmo.db.session import SessionLocal
+        from aicmo.modules.creative.gateway.service import sweep_recoverable_jobs
+
+        async with SessionLocal() as _s:
+            report["gateway_recovery"] = await sweep_recoverable_jobs(_s)
+    except Exception as e:  # recovery sweep never fails the health report
+        log.warning("gateway.recovery.sweep_failed", error_type=type(e).__name__)
+
     # P0-4F.17E.1 — queue recovery (F-1): re-dispatch generation jobs stuck QUEUED
     # with no live queue message (crash / lost Redis message). Uses this cron's own
     # ARQ pool; bounded, per-org authorized context, idempotent (_job_id dedup +

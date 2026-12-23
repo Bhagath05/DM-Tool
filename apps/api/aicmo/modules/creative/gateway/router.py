@@ -133,6 +133,23 @@ async def create_generation(
         )
     except SelectionError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except service.GatewayPersistenceError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    return _job_out(job)
+
+
+@router.post("/generations/{job_id}/recover", response_model=JobResponse)
+async def recover_generation(
+    job_id: uuid.UUID,
+    tenant: Annotated[TenantContext, Depends(_RequireCreate)],
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> JobResponse:
+    """Retry saving / accounting for an already-generated result. Never calls the
+    image provider again, so it can never cause a second paid generation."""
+    _require_studio()
+    job = await service.recover_job(session, tenant=tenant, job_id=job_id)
+    if job is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Generation job not found.")
     return _job_out(job)
 
 
