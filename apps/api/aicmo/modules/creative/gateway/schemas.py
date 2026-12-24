@@ -68,5 +68,23 @@ class JobResponse(BaseModel):
     created_at: datetime | None = None
 
 
+class GenerationSubmitResponse(JobResponse):
+    """`POST /generations` only. ``replayed`` says what THIS request did — True when an
+    idempotency key matched an existing job, which is returned unchanged and is never
+    re-run; False when this request created the job (always False without a key).
+    It is not a property of the job, so `GET` / history keep `JobResponse`."""
+
+    replayed: bool
+
+
+class GatewayErrorResponse(BaseModel):
+    """Idempotency errors: ``detail`` is a plain, user-safe sentence; ``code`` is
+    machine-readable (`idempotency_key_mismatch`, `idempotency_key_invalid`,
+    `idempotency_key_reused`). Other gateway errors keep the plain `{detail}` shape."""
+
+    detail: str
+    code: str
+
+
 class JobList(BaseModel):
     items: list[JobResponse]

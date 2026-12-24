@@ -744,8 +744,12 @@ async def test_http_keyless_request_is_unchanged(http_env):
     async with _client() as c:
         r = await c.post(_URL, headers=_hdr(ws), json=_BODY)
     assert r.status_code == 201, r.text
-    assert set(r.json()) == set(JobResponse.model_fields)  # schema unchanged
+    # Every pre-existing field is still there; CS-4.1b.3 adds only `replayed`, which
+    # is truthfully False (this request created the job).
+    assert set(r.json()) == set(JobResponse.model_fields) | {"replayed"}
+    assert r.json()["replayed"] is False
     assert r.json()["status"] == "succeeded"
+    assert "location" not in r.headers and "retry-after" not in r.headers
 
 
 @pytest.mark.asyncio

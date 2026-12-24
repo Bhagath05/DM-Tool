@@ -17,7 +17,9 @@ from aicmo.modules.creative.gateway import idempotency as idem
 from aicmo.modules.creative.gateway import service
 from aicmo.modules.creative.gateway.registry import catalog
 from aicmo.modules.creative.gateway.schemas import (
+    GatewayErrorResponse,
     GenerateRequest,
+    GenerationSubmitResponse,
     JobList,
     JobResponse,
     ModelResult,
@@ -115,15 +117,61 @@ async def list_generations(
     return JobList(items=[_job_out(job) for job in jobs])
 
 
+# CS-4.1b.3 — how long a client should wait before polling a job that is still
+# running. A generation takes ~15-20 s; 2 s keeps polling light but responsive.
+POLL_RETRY_AFTER_S = 2
+
+
+def _poll_path(request: Request, job_id: uuid.UUID) -> str:
+    """Relative URL of the tenant-scoped `GET /generations/{job_id}` route, resolved
+    from the app's own routing (mount prefix + any ASGI root_path) — never guessed.
+    Relative on purpose: behind the hosting proxy the request scheme/host may not be
+    the public ones, and RFC 9110 allows a relative `Location`."""
+    path = request.app.url_path_for("read_generation", job_id=str(job_id))
+    return f"{request.scope.get('root_path', '')}{path}"
+
+
+def _submission_out(job, *, replayed: bool) -> GenerationSubmitResponse:
+    return GenerationSubmitResponse(**_job_out(job).model_dump(), replayed=replayed)
+
+
+_POLL_HEADERS = {
+    "Location": {
+        "description": "Relative URL of `GET …/generations/{job_id}` to poll.",
+        "schema": {"type": "string"},
+    },
+    "Retry-After": {
+        "description": "Seconds to wait before polling.",
+        "schema": {"type": "integer"},
+    },
+}
+
+
 @router.post(
     "/generations",
-    response_model=JobResponse,
+    response_model=GenerationSubmitResponse,
     status_code=status.HTTP_201_CREATED,
     responses={
-        200: {"description": "Idempotent replay: the job for this key has finished."},
-        202: {"description": "Idempotent replay: the job for this key is still running."},
-        400: {"description": "Unusable Idempotency-Key / X-Idempotency-Key header."},
-        409: {"description": "No model for these settings, or the key belongs to another request."},
+        201: {"description": "Created: this request created (and ran) the job. `replayed=false`."},
+        200: {
+            "model": GenerationSubmitResponse,
+            "description": "Idempotent replay: the existing job for this key has settled "
+            "(succeeded, partial, failed, outcome unknown, or still saving). `replayed=true`.",
+        },
+        202: {
+            "model": GenerationSubmitResponse,
+            "description": "Idempotent replay: the existing job for this key is still "
+            "running. Poll `Location` after `Retry-After` seconds. `replayed=true`.",
+            "headers": _POLL_HEADERS,
+        },
+        400: {
+            "model": GatewayErrorResponse,
+            "description": "Unusable Idempotency-Key / X-Idempotency-Key header.",
+        },
+        409: {
+            "description": "No verified model for these settings (`{detail}`), or the key "
+            "belongs to a different request or user (`{detail, code: idempotency_key_reused}`).",
+        },
     },
 )
 async def create_generation(
@@ -132,7 +180,7 @@ async def create_generation(
     response: Response,
     tenant: Annotated[TenantContext, Depends(_RequireCreate)],
     session: Annotated[AsyncSession, Depends(get_db)],
-) -> JobResponse | JSONResponse:
+) -> GenerationSubmitResponse | JSONResponse:
     _require_studio()
     # CS-4.1b.2 — validated only after authentication + `content.create`, so an
     # unauthorized caller learns nothing about keys.
@@ -146,6 +194,10 @@ async def create_generation(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={"detail": str(exc), "code": exc.code},
         )
+    if idempotency_key is None:
+        # Keys are optional until every client sends one (CS-4.1b.4); this event
+        # measures how many requests still arrive without one.
+        log.info("gateway.idempotency.keyless_request")
     try:
         submission = await service.submit_generation(
             session,
@@ -168,13 +220,17 @@ async def create_generation(
         )
     except service.GatewayPersistenceError as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    job = submission.job
     if submission.replayed:
-        response.status_code = (
-            status.HTTP_202_ACCEPTED
-            if submission.job.status == service.JOB_RUNNING
-            else status.HTTP_200_OK
-        )
-    return _job_out(submission.job)
+        if job.status == service.JOB_RUNNING:
+            # Only a still-running job needs polling; settled replays (200) and
+            # created jobs (201) already carry the final state.
+            response.status_code = status.HTTP_202_ACCEPTED
+            response.headers["Location"] = _poll_path(request, job.id)
+            response.headers["Retry-After"] = str(POLL_RETRY_AFTER_S)
+        else:
+            response.status_code = status.HTTP_200_OK
+    return _submission_out(job, replayed=submission.replayed)
 
 
 @router.post("/generations/{job_id}/recover", response_model=JobResponse)
