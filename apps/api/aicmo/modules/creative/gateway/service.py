@@ -43,7 +43,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -57,6 +58,7 @@ from aicmo.modules.ai_audit.service import (
     record_ai_generation,
 )
 from aicmo.modules.creative.cost import record_cost
+from aicmo.modules.creative.gateway import idempotency as idem
 from aicmo.modules.creative.gateway.executor import (
     OUTCOME_UNKNOWN,
     OUTCOME_UNUSABLE,
@@ -67,7 +69,11 @@ from aicmo.modules.creative.gateway.executor import (
 )
 from aicmo.modules.creative.gateway.models import CreativeGenerationJob
 from aicmo.modules.creative.gateway.registry import ModelCapability
-from aicmo.modules.creative.gateway.selection import SelectionError, plan_selection
+from aicmo.modules.creative.gateway.selection import (
+    SelectionError,
+    SelectionPlan,
+    plan_selection,
+)
 from aicmo.modules.creative.storage.base import StorageBackend, StorageRef
 from aicmo.modules.creative.storage.registry import get_storage_backend
 from aicmo.tenancy.context import TenantContext
@@ -416,11 +422,7 @@ async def run_generation(
         task=task,
         status=JOB_RUNNING,
         prompt=prompt,
-        params={
-            "aspect_ratio": aspect_ratio,
-            "resolution": resolution,
-            "model_ids": [model.model_id for model in plan.models],
-        },
+        params=_job_params(plan, aspect_ratio=aspect_ratio, resolution=resolution),
         explanation=plan.explanation,
         results=[_new_row(job_id, model) for model in plan.models],
         attempt_count=0,
@@ -430,8 +432,44 @@ async def run_generation(
     # T0 — every operation is durable as `prepared` before any provider call.
     await session.commit()
     ref = _JobRef(id=job_id, organization_id=tenant.organization_id, brand_id=brand_id)
-    log.info("gateway.job.prepared", job_id=str(job_id), operations=len(plan.models))
+    await _execute_job(
+        session,
+        ref,
+        job,
+        plan,
+        tenant=tenant,
+        task=task,
+        prompt=prompt,
+        aspect_ratio=aspect_ratio,
+        resolution=resolution,
+    )
+    return job
 
+
+def _job_params(
+    plan: SelectionPlan, *, aspect_ratio: str | None, resolution: str | None
+) -> dict[str, Any]:
+    return {
+        "aspect_ratio": aspect_ratio,
+        "resolution": resolution,
+        "model_ids": [model.model_id for model in plan.models],
+    }
+
+
+async def _execute_job(
+    session: AsyncSession,
+    ref: _JobRef,
+    job: CreativeGenerationJob,
+    plan: SelectionPlan,
+    *,
+    tenant: TenantContext,
+    task: str,
+    prompt: str,
+    aspect_ratio: str | None,
+    resolution: str | None,
+) -> None:
+    """Run every operation of a job whose T0 is already committed (CS-4.1a flow)."""
+    log.info("gateway.job.prepared", job_id=str(ref.id), operations=len(plan.models))
     storage = get_storage_backend()
     for model in plan.models:
         await _run_operation(
@@ -447,7 +485,214 @@ async def run_generation(
         )
     await _finalize(session, ref, job, tenant=tenant)
     await session.refresh(job)
-    return job
+
+
+# --------------------------------------------------------------------------
+#  Request idempotency (CS-4.1b.2) — the unique index is the arbiter.
+# --------------------------------------------------------------------------
+# Bounded retries for the rare case where the row that won the conflict is gone
+# again before it can be read (e.g. its brand was deleted in between).
+_CLAIM_ATTEMPTS = 3
+_CONFLICT_MESSAGE = (
+    "This request key was already used for a different generation. Start a new generation instead."
+)
+
+
+class IdempotencyConflictError(RuntimeError):
+    """The key is bound to a different request or to another user's submission.
+    Deliberately carries no job details."""
+
+
+@dataclass(frozen=True)
+class GenerationSubmission:
+    job: CreativeGenerationJob
+    # True when an existing job was returned instead of creating one.
+    replayed: bool
+
+
+async def submit_generation(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    mode: str,
+    task: str,
+    prompt: str,
+    model_ids: list[str] | None,
+    aspect_ratio: str | None,
+    resolution: str | None,
+    idempotency_key: str | None,
+) -> GenerationSubmission:
+    """Create-or-replay a generation for ``idempotency_key``.
+
+    Without a key this is exactly ``run_generation``. With a key, at most one job ever
+    exists per (organization, brand, key): the first request creates and runs it; every
+    other request — retried, concurrent, or after completion — gets that job back
+    without the provider being called again, provided it carries the same request
+    fingerprint and comes from the same user. Anything else is a conflict.
+    """
+    if idempotency_key is None:
+        job = await run_generation(
+            session,
+            tenant=tenant,
+            mode=mode,
+            task=task,
+            prompt=prompt,
+            model_ids=model_ids,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+        )
+        return GenerationSubmission(job=job, replayed=False)
+
+    brand_id = tenant.brand_id
+    if brand_id is None:
+        raise SelectionError("A brand is required for generation.")
+    request_fields: dict[str, Any] = {
+        "task": task,
+        "mode": mode,
+        "prompt": prompt,
+        "model_ids": model_ids,
+        "aspect_ratio": aspect_ratio,
+        "resolution": resolution,
+    }
+    fingerprint = idem.request_fingerprint(**request_fields)
+    key_label = idem.key_digest(idempotency_key)
+
+    # Read first, so a retry is answered from the stored job even if the catalog
+    # has changed since (the unique index below remains the correctness mechanism).
+    existing = await _find_keyed_job(session, tenant=tenant, key=idempotency_key)
+    if existing is not None:
+        return _replay_or_conflict(
+            existing, tenant=tenant, fingerprint=fingerprint, key_label=key_label
+        )
+
+    plan = plan_selection(
+        mode=mode,
+        task=task,
+        model_ids=model_ids,
+        aspect_ratio=aspect_ratio,
+        resolution=resolution,
+    )
+    for _ in range(_CLAIM_ATTEMPTS):
+        job_id = uuid.uuid4()
+        params = _job_params(plan, aspect_ratio=aspect_ratio, resolution=resolution)
+        params["request"] = idem.stored_request(**request_fields)
+        created = await _insert_keyed_job(
+            session,
+            job_id=job_id,
+            tenant=tenant,
+            plan=plan,
+            mode=mode,
+            task=task,
+            prompt=prompt,
+            params=params,
+            key=idempotency_key,
+            fingerprint=fingerprint,
+        )
+        # T0 — committed before any provider call (owner) or before reading the
+        # winner (loser). A loser's INSERT waited for the winner to commit or abort.
+        await session.commit()
+        if created:
+            job = await session.get(CreativeGenerationJob, job_id)
+            if job is None:  # pragma: no cover - committed in this very session
+                raise RuntimeError("The new generation job could not be loaded.")
+            log.info("gateway.idempotency.created", job_id=str(job_id), key=key_label)
+            ref = _JobRef(id=job_id, organization_id=tenant.organization_id, brand_id=brand_id)
+            await _execute_job(
+                session,
+                ref,
+                job,
+                plan,
+                tenant=tenant,
+                task=task,
+                prompt=prompt,
+                aspect_ratio=aspect_ratio,
+                resolution=resolution,
+            )
+            return GenerationSubmission(job=job, replayed=False)
+        existing = await _find_keyed_job(session, tenant=tenant, key=idempotency_key)
+        if existing is not None:
+            return _replay_or_conflict(
+                existing, tenant=tenant, fingerprint=fingerprint, key_label=key_label
+            )
+        log.warning("gateway.idempotency.winner_vanished", key=key_label)
+    raise RuntimeError("The idempotency key could not be resolved. Please try again.")
+
+
+async def _find_keyed_job(
+    session: AsyncSession, *, tenant: TenantContext, key: str
+) -> CreativeGenerationJob | None:
+    """The job bound to ``key`` in this tenant's (organization, brand) scope only.
+    Never loads ``params`` (it can hold a transient recovery capture)."""
+    await _rls.set_org_context(session, organization_id=tenant.organization_id)
+    return (
+        await session.execute(
+            select(CreativeGenerationJob)
+            .options(defer(CreativeGenerationJob.params))
+            .where(
+                CreativeGenerationJob.organization_id == tenant.organization_id,
+                CreativeGenerationJob.brand_id == tenant.brand_id,
+                CreativeGenerationJob.idempotency_key == key,
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+
+
+async def _insert_keyed_job(
+    session: AsyncSession,
+    *,
+    job_id: uuid.UUID,
+    tenant: TenantContext,
+    plan: SelectionPlan,
+    mode: str,
+    task: str,
+    prompt: str,
+    params: dict[str, Any],
+    key: str,
+    fingerprint: str,
+) -> bool:
+    """Atomic claim of ``key``: True iff this call inserted the job. On conflict the
+    row is NOT returned (``DO NOTHING``), so the caller re-reads it."""
+    stmt = (
+        pg_insert(CreativeGenerationJob)
+        .values(
+            id=job_id,
+            organization_id=tenant.organization_id,
+            brand_id=tenant.brand_id,
+            user_id=tenant.user_id,
+            mode=mode,
+            task=task,
+            status=JOB_RUNNING,
+            prompt=prompt,
+            params=params,
+            explanation=plan.explanation,
+            results=[_new_row(job_id, model) for model in plan.models],
+            attempt_count=0,
+            idempotency_key=key,
+            request_fingerprint=fingerprint,
+        )
+        .on_conflict_do_nothing(
+            index_elements=["organization_id", "brand_id", "idempotency_key"],
+            index_where=text("idempotency_key IS NOT NULL"),
+        )
+        .returning(CreativeGenerationJob.id)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none() is not None
+
+
+def _replay_or_conflict(
+    job: CreativeGenerationJob, *, tenant: TenantContext, fingerprint: str, key_label: str
+) -> GenerationSubmission:
+    """Return the existing job (read-only — never re-executed) or refuse."""
+    if job.user_id != tenant.user_id or job.request_fingerprint != fingerprint:
+        log.warning(
+            "gateway.idempotency.conflict",
+            key=key_label,
+            reason="user" if job.user_id != tenant.user_id else "fingerprint",
+        )
+        raise IdempotencyConflictError(_CONFLICT_MESSAGE)
+    log.info("gateway.idempotency.replayed", job_id=str(job.id), status=job.status, key=key_label)
+    return GenerationSubmission(job=job, replayed=True)
 
 
 async def _run_operation(
@@ -1099,6 +1344,8 @@ async def list_jobs(
 
 __all__ = [
     "GatewayPersistenceError",
+    "GenerationSubmission",
+    "IdempotencyConflictError",
     "SelectionError",
     "derive_job_status",
     "get_job",
@@ -1106,5 +1353,6 @@ __all__ = [
     "phase_of",
     "recover_job",
     "run_generation",
+    "submit_generation",
     "sweep_recoverable_jobs",
 ]

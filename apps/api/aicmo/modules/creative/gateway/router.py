@@ -5,13 +5,15 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import structlog
 
 from aicmo.config import get_settings
 from aicmo.db.session import get_db
+from aicmo.modules.creative.gateway import idempotency as idem
 from aicmo.modules.creative.gateway import service
 from aicmo.modules.creative.gateway.registry import catalog
 from aicmo.modules.creative.gateway.schemas import (
@@ -113,15 +115,39 @@ async def list_generations(
     return JobList(items=[_job_out(job) for job in jobs])
 
 
-@router.post("/generations", response_model=JobResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/generations",
+    response_model=JobResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        200: {"description": "Idempotent replay: the job for this key has finished."},
+        202: {"description": "Idempotent replay: the job for this key is still running."},
+        400: {"description": "Unusable Idempotency-Key / X-Idempotency-Key header."},
+        409: {"description": "No model for these settings, or the key belongs to another request."},
+    },
+)
 async def create_generation(
     payload: GenerateRequest,
+    request: Request,
+    response: Response,
     tenant: Annotated[TenantContext, Depends(_RequireCreate)],
     session: Annotated[AsyncSession, Depends(get_db)],
-) -> JobResponse:
+) -> JobResponse | JSONResponse:
     _require_studio()
+    # CS-4.1b.2 — validated only after authentication + `content.create`, so an
+    # unauthorized caller learns nothing about keys.
     try:
-        job = await service.run_generation(
+        idempotency_key = idem.resolve_idempotency_key(
+            request.headers.getlist(idem.PRIMARY_HEADER),
+            request.headers.getlist(idem.COMPAT_HEADER),
+        )
+    except idem.IdempotencyKeyError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"detail": str(exc), "code": exc.code},
+        )
+    try:
+        submission = await service.submit_generation(
             session,
             tenant=tenant,
             mode=payload.mode,
@@ -130,12 +156,25 @@ async def create_generation(
             model_ids=payload.model_ids,
             aspect_ratio=payload.aspect_ratio,
             resolution=payload.resolution,
+            idempotency_key=idempotency_key,
         )
     except SelectionError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except service.IdempotencyConflictError as exc:
+        # Generic on purpose: no job id, status, prompt or owner.
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(exc), "code": "idempotency_key_reused"},
+        )
     except service.GatewayPersistenceError as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-    return _job_out(job)
+    if submission.replayed:
+        response.status_code = (
+            status.HTTP_202_ACCEPTED
+            if submission.job.status == service.JOB_RUNNING
+            else status.HTTP_200_OK
+        )
+    return _job_out(submission.job)
 
 
 @router.post("/generations/{job_id}/recover", response_model=JobResponse)
