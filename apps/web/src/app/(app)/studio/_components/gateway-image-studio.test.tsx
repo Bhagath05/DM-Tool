@@ -12,6 +12,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GatewayJob, GatewayModel } from "@/lib/api";
 
 const listModelsMock = vi.fn();
+// CS-4.1b.4: generation goes through the keyed `submit` (the keyless `generate`
+// no longer exists); it resolves to a {job, httpStatus, location, retryAfter} envelope.
 const generateMock = vi.fn();
 const historyMock = vi.fn();
 
@@ -22,13 +24,18 @@ vi.mock("@/lib/api", async () => {
     api: {
       creativeGateway: {
         listModels: () => listModelsMock(),
-        generate: (p: unknown) => generateMock(p),
+        submit: (p: unknown, o: unknown) => generateMock(p, o),
+        pollJob: vi.fn(),
         getJob: vi.fn(),
         history: () => historyMock(),
       },
     },
   };
 });
+
+function created(job: GatewayJob) {
+  return { job: { ...job, replayed: false }, httpStatus: 201, location: null, retryAfter: null };
+}
 
 import { ApiError } from "@/lib/api";
 
@@ -119,7 +126,7 @@ describe("GatewayImageStudio", () => {
   it("generates and shows the image with real provenance", async () => {
     listModelsMock.mockResolvedValue([OPENAI_MODEL]);
     historyMock.mockResolvedValue([]);
-    generateMock.mockResolvedValue(succeededJob());
+    generateMock.mockResolvedValue(created(succeededJob()));
     render(<GatewayImageStudio />);
 
     await screen.findByText(/automatically pick/i);

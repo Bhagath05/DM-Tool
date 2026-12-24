@@ -137,16 +137,30 @@ function formatDetail(detail: unknown): string {
   return String(detail ?? "Request failed");
 }
 
-async function request<T>(
+type RequestOptions = RequestInit & {
+  token?: string;
+  /** Override the cached active org for this one call. */
+  organizationId?: string | null;
+  /** Override the cached active brand for this one call. */
+  brandId?: string | null;
+};
+
+/** A successful response plus the HTTP metadata some flows need (CS-4.1b.4:
+ *  202 vs 200/201 and the `Location` / `Retry-After` polling headers). */
+interface ApiResponse<T> {
+  data: T;
+  status: number;
+  headers: Headers;
+}
+
+async function request<T>(path: string, init?: RequestOptions): Promise<T> {
+  return (await requestWithResponse<T>(path, init)).data;
+}
+
+async function requestWithResponse<T>(
   path: string,
-  init?: RequestInit & {
-    token?: string;
-    /** Override the cached active org for this one call. */
-    organizationId?: string | null;
-    /** Override the cached active brand for this one call. */
-    brandId?: string | null;
-  },
-): Promise<T> {
+  init?: RequestOptions,
+): Promise<ApiResponse<T>> {
   const headers = new Headers(init?.headers);
   headers.set("Content-Type", "application/json");
 
@@ -216,7 +230,7 @@ async function request<T>(
     throw err;
   }
 
-  return body as T;
+  return { data: body as T, status: res.status, headers: res.headers };
 }
 
 export interface GrowthMilestone {
@@ -5341,11 +5355,37 @@ export const api = {
       const items = await request<GatewayModel[]>("/api/v1/creative/gateway/models");
       return items;
     },
-    generate: (payload: GatewayGenerateRequest) =>
-      request<GatewayJob>("/api/v1/creative/gateway/generations", {
+    /**
+     * CS-4.1b.4 — submit ONE logical generation. The caller owns the key: one key
+     * per Generate action, reused verbatim (with the identical payload) on every
+     * retry, so the server can return the existing job instead of a second paid
+     * generation. There is deliberately no keyless variant.
+     */
+    submit: async (
+      payload: GatewayGenerateRequest,
+      opts: { idempotencyKey: string; signal?: AbortSignal },
+    ): Promise<GatewaySubmission> => {
+      if (!GATEWAY_KEY_PATTERN.test(opts.idempotencyKey)) {
+        throw new Error("Invalid idempotency key."); // never sent malformed
+      }
+      const res = await requestWithResponse<GatewaySubmitJob>(GATEWAY_GENERATIONS_PATH, {
         method: "POST",
         body: JSON.stringify(payload),
-      }),
+        headers: { "Idempotency-Key": opts.idempotencyKey },
+        signal: opts.signal,
+      });
+      return {
+        job: res.data,
+        httpStatus: res.status,
+        location: res.headers.get("Location"),
+        retryAfter: res.headers.get("Retry-After"),
+      };
+    },
+    /** Poll a job through the tenant-scoped GET. A server-supplied `Location` is
+     *  used only after it is proven to be exactly that job's gateway endpoint on
+     *  the configured API origin — see `resolveGatewayPollPath`. */
+    pollJob: async (location: string | null, jobId: string): Promise<GatewayJob> =>
+      request<GatewayJob>(resolveGatewayPollPath(location, jobId).path),
     getJob: (id: string) =>
       request<GatewayJob>(`/api/v1/creative/gateway/generations/${id}`),
     history: async (): Promise<GatewayJob[]> => {
@@ -5411,6 +5451,67 @@ export interface GatewayJob {
   results: GatewayModelResult[];
   error_message: string | null;
   created_at: string | null;
+}
+
+/** `POST /generations` body (CS-4.1b.3). `replayed` says what THIS request did:
+ *  `false` — it created the job; `true` — the key matched an existing job, which
+ *  is returned unchanged and was not run again. Only the submit endpoint has it. */
+export interface GatewaySubmitJob extends GatewayJob {
+  replayed: boolean;
+}
+
+export interface GatewaySubmission {
+  job: GatewaySubmitJob;
+  /** 201 created · 200 settled replay · 202 replay of a still-running job. */
+  httpStatus: number;
+  /** 202 only: where to poll, and how long to wait first (raw header values). */
+  location: string | null;
+  retryAfter: string | null;
+}
+
+const GATEWAY_GENERATIONS_PATH = "/api/v1/creative/gateway/generations";
+// The server accepts 16–100 of [A-Za-z0-9_-]; a UUIDv4 is what the client mints.
+const GATEWAY_KEY_PATTERN = /^[A-Za-z0-9_-]{16,100}$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface GatewayPollTarget {
+  /** API-relative path to request (always the tenant-scoped GET for the job). */
+  path: string;
+  /** True when it came from a verified server `Location`; false when the header
+   *  was absent or REJECTED as untrusted (the canonical path is used instead). */
+  fromLocation: boolean;
+}
+
+/**
+ * The only path a gateway poll may request: the tenant-scoped GET for `jobId`.
+ *
+ * A server-supplied `Location` (relative, or absolute on the configured API
+ * origin) is accepted only if it resolves to exactly that path — no other origin,
+ * route, query string, fragment or credentials. Anything else is rejected: it is
+ * never requested, and the canonical path for the job id the server returned is
+ * used instead, so an unexpected header can never steer the client elsewhere.
+ */
+export function resolveGatewayPollPath(
+  location: string | null,
+  jobId: string,
+): GatewayPollTarget {
+  if (!UUID_PATTERN.test(jobId)) throw new Error("Invalid generation job id.");
+  const canonical = `${GATEWAY_GENERATIONS_PATH}/${jobId.toLowerCase()}`;
+  if (!location) return { path: canonical, fromLocation: false };
+  try {
+    const base = new URL(`${API_URL}/`);
+    const target = new URL(location, base);
+    const trusted =
+      target.origin === base.origin &&
+      target.pathname.toLowerCase() === canonical &&
+      !target.search &&
+      !target.hash &&
+      !target.username &&
+      !target.password;
+    return { path: canonical, fromLocation: trusted };
+  } catch {
+    return { path: canonical, fromLocation: false };
+  }
 }
 
 // ---------- Performance Intelligence (Phase 9.1) ----------

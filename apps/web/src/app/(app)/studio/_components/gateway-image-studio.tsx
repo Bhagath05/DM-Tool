@@ -11,19 +11,72 @@
  * and cost is only displayed when it is backed by real usage data.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Surface } from "@/components/ui/surface";
 import {
   ApiError,
   api,
   mediaUrl,
+  type GatewayGenerateRequest,
   type GatewayJob,
   type GatewayMode,
   type GatewayModel,
 } from "@/lib/api";
+import {
+  GenerationCancelledError,
+  SubmissionUnconfirmedError,
+  attemptFor,
+  pollUntilSettled,
+  submitAttempt,
+  type GenerationAttempt,
+} from "@/lib/gateway-generation";
 
 const IMAGE_TASK = "image.generate";
+
+/** CS-4.1b.4 — where a Generate action is in its lifecycle. */
+type Phase =
+  | "idle"
+  | "submitting" // request in flight
+  | "retrying" // connection dropped; re-sending the SAME request
+  | "reconnecting" // the server says this request is already running
+  | "checking" // checking on that running request
+  | "paused" // status checks paused; the image may still be generating
+  | "unconfirmed"; // retries exhausted; the request may or may not exist
+
+const BUSY_PHASES: ReadonlySet<Phase> = new Set(["submitting", "retrying", "reconnecting", "checking"]);
+
+const MSG = {
+  retrying: "Connection interrupted — safely checking on your request…",
+  reconnecting: "This image is already being created. Reconnecting to it…",
+  checking: "Checking on your image…",
+  replayed:
+    "This image was already requested, so we're showing the existing result — you weren't charged twice.",
+  replayedReady:
+    "Your image is ready. It was already being created, so it wasn't generated (or charged) twice.",
+  unconfirmed:
+    "We couldn't confirm whether your image was created — it may still be in progress. Check again to find out; it won't create a second image.",
+  paused:
+    "Status checks paused. Your image may still be generating — it will appear in your history when it's ready.",
+  lost: "We can't check on this image any more. If it was created, it will appear in your generation history.",
+  keyReused: "Something changed while we were sending your request. Please press Generate again.",
+} as const;
+
+function submitErrorMessage(e: unknown): string {
+  if (e instanceof ApiError) {
+    const code =
+      e.body && typeof e.body === "object" && "code" in e.body
+        ? (e.body as { code?: unknown }).code
+        : undefined;
+    if (e.status === 409 && code === "idempotency_key_reused") return MSG.keyReused;
+    if (e.status === 409) return e.message || "That request couldn't be scheduled.";
+    if (e.status === 403) return "You don't have permission to generate creatives in this workspace.";
+    if (e.status === 429) return "You've reached your plan's generation limit for this period.";
+    if (e.status === 400) return "Something went wrong sending your request. Please press Generate again.";
+    return e.message || "Generation failed. Please try again.";
+  }
+  return "Generation failed. Please try again.";
+}
 
 const OBJECTIVES = [
   { value: "", label: "No specific objective" },
@@ -64,9 +117,37 @@ export function GatewayImageStudio() {
   const [mode, setMode] = useState<GatewayMode>("auto");
   const [manualModelId, setManualModelId] = useState<string>("");
 
-  const [submitting, setSubmitting] = useState(false);
+  const [phase, setPhase] = useState<Phase>("idle");
+  const [notice, setNotice] = useState<string | null>(null);
   const [job, setJob] = useState<GatewayJob | null>(null);
   const [genError, setGenError] = useState<string | null>(null);
+
+  // CS-4.1b.4 — refs, not state, so guards hold within the same frame.
+  const inFlightRef = useRef(false); // a request is being sent right now
+  // The attempt whose outcome is still open (in flight, running, or unconfirmed).
+  // Its key is only ever re-sent with its own frozen payload.
+  const unresolvedRef = useRef<GenerationAttempt | null>(null);
+  const pollRef = useRef<{ jobId: string; controller: AbortController } | null>(null);
+  const pendingPollRef = useRef<{
+    jobId: string;
+    location: string | null;
+    retryAfter: string | null;
+  } | null>(null);
+  const lifecycleRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const lifecycle = new AbortController();
+    lifecycleRef.current = lifecycle;
+    return () => {
+      // Leaving the page stops retries and status checks. It never submits
+      // anything, and an in-flight request is left to finish server-side.
+      lifecycle.abort();
+      pollRef.current?.controller.abort();
+      pollRef.current = null;
+    };
+  }, []);
+
+  const busy = BUSY_PHASES.has(phase);
 
   const [history, setHistory] = useState<GatewayJob[]>([]);
 
@@ -136,46 +217,139 @@ export function GatewayImageStudio() {
     "Image generation isn't available yet.";
 
   const canGenerate =
-    !submitting && description.trim().length > 0 && verifiedImageModels.length > 0;
+    !busy && description.trim().length > 0 && verifiedImageModels.length > 0;
+
+  /** The job's outcome is known: show it, close the attempt (its key is retired). */
+  const settle = useCallback(
+    (settled: GatewayJob, message: string | null) => {
+      unresolvedRef.current = null;
+      pendingPollRef.current = null;
+      setJob(settled);
+      setNotice(message);
+      setPhase("idle");
+      void loadHistory();
+    },
+    [loadHistory],
+  );
+
+  /** Watch an existing job (HTTP 202). Read-only: never submits a generation. */
+  const startPolling = useCallback(
+    (jobId: string, location: string | null, retryAfter: string | null) => {
+      if (pollRef.current?.jobId === jobId) return; // one loop per job
+      pollRef.current?.controller.abort();
+      const controller = new AbortController();
+      lifecycleRef.current?.signal.addEventListener("abort", () => controller.abort(), {
+        once: true,
+      });
+      pollRef.current = { jobId, controller };
+      pendingPollRef.current = { jobId, location, retryAfter };
+      setPhase("reconnecting");
+      void (async () => {
+        const outcome = await pollUntilSettled(jobId, location, retryAfter, {
+          poll: api.creativeGateway.pollJob,
+          signal: controller.signal,
+          onCheck: () => {
+            setPhase("checking");
+            setNotice(MSG.checking);
+          },
+        });
+        if (pollRef.current?.controller === controller) pollRef.current = null;
+        if (outcome.kind === "cancelled") return;
+        if (outcome.kind === "settled") {
+          settle(outcome.job, MSG.replayedReady);
+        } else if (outcome.kind === "paused") {
+          setPhase("paused"); // NOT a failure: the job may still be running
+          setNotice(MSG.paused);
+        } else {
+          unresolvedRef.current = null;
+          pendingPollRef.current = null;
+          setPhase("idle");
+          setNotice(null);
+          setGenError(MSG.lost);
+        }
+      })();
+    },
+    [settle],
+  );
+
+  /** Send one attempt (its key + frozen payload); retries reuse both verbatim. */
+  const runAttempt = useCallback(
+    async (attempt: GenerationAttempt) => {
+      if (inFlightRef.current) return; // same-frame double click
+      inFlightRef.current = true;
+      unresolvedRef.current = attempt;
+      setPhase("submitting");
+      setGenError(null);
+      setNotice(null);
+      setJob(null);
+      try {
+        const submission = await submitAttempt(attempt, {
+          submit: api.creativeGateway.submit,
+          lifecycle: lifecycleRef.current?.signal,
+          onRetry: () => {
+            setPhase("retrying");
+            setNotice(MSG.retrying);
+          },
+        });
+        if (submission.httpStatus === 202 || submission.job.status === "running") {
+          setNotice(MSG.reconnecting);
+          startPolling(submission.job.id, submission.location, submission.retryAfter);
+          return;
+        }
+        settle(submission.job, submission.job.replayed ? MSG.replayed : null);
+      } catch (e) {
+        if (e instanceof GenerationCancelledError) return;
+        if (e instanceof SubmissionUnconfirmedError) {
+          setPhase("unconfirmed"); // keep the attempt: "Check again" re-sends it
+          setNotice(null);
+          setGenError(MSG.unconfirmed);
+          return;
+        }
+        unresolvedRef.current = null; // a definitive answer: nothing pending
+        setPhase("idle");
+        setNotice(null);
+        setGenError(submitErrorMessage(e));
+      } finally {
+        inFlightRef.current = false;
+      }
+    },
+    [settle, startPolling],
+  );
 
   const generate = useCallback(async () => {
-    if (!canGenerate) return;
-    setSubmitting(true);
-    setGenError(null);
-    setJob(null);
+    if (!canGenerate || inFlightRef.current) return;
     const prompt = composePrompt({ description, objective, audience, brandStyle });
     let modelIds: string[] | null = null;
     if (mode === "manual") modelIds = manualModelId ? [manualModelId] : null;
     else if (mode === "compare") modelIds = verifiedImageModels.map((m) => m.model_id);
-    try {
-      const result = await api.creativeGateway.generate({
-        mode,
-        task: IMAGE_TASK,
-        prompt,
-        model_ids: modelIds,
-        aspect_ratio: aspectRatio,
-        resolution: "standard",
-      });
-      setJob(result);
-      void loadHistory();
-    } catch (e) {
-      if (e instanceof ApiError) {
-        if (e.status === 409) setGenError(e.message || "That request couldn't be scheduled.");
-        else if (e.status === 403)
-          setGenError("You don't have permission to generate creatives in this workspace.");
-        else if (e.status === 429)
-          setGenError("You've reached your plan's generation limit for this period.");
-        else setGenError(e.message || "Generation failed. Please try again.");
-      } else {
-        setGenError("Generation failed. Please try again.");
-      }
-    } finally {
-      setSubmitting(false);
-    }
+    const payload: GatewayGenerateRequest = {
+      mode,
+      task: IMAGE_TASK,
+      prompt,
+      model_ids: modelIds,
+      aspect_ratio: aspectRatio,
+      resolution: "standard",
+    };
+    // Same request as an unresolved one → retry it (same key). Anything else →
+    // a new generation with a brand-new key, even for an identical prompt.
+    await runAttempt(attemptFor(payload, unresolvedRef.current));
   }, [
     canGenerate, description, objective, audience, brandStyle, mode, manualModelId,
-    verifiedImageModels, aspectRatio, loadHistory,
+    verifiedImageModels, aspectRatio, runAttempt,
   ]);
+
+  /** "Check again" after an unconfirmed request: re-send the SAME attempt. */
+  const checkAgain = useCallback(() => {
+    if (unresolvedRef.current) void runAttempt(unresolvedRef.current);
+  }, [runAttempt]);
+
+  /** "Check status" after polling paused: watch the SAME job again (GET only). */
+  const checkStatus = useCallback(() => {
+    const pending = pendingPollRef.current;
+    if (!pending) return;
+    setNotice(MSG.checking);
+    startPolling(pending.jobId, pending.location, pending.retryAfter);
+  }, [startPolling]);
 
   return (
     <div className="space-y-6">
@@ -338,11 +512,42 @@ export function GatewayImageStudio() {
           disabled={!canGenerate}
           className="rounded-md bg-[var(--primary,#2563eb)] px-5 py-2.5 text-sm font-medium text-white disabled:opacity-50"
         >
-          {submitting ? "Generating…" : "Generate image"}
+          {phase === "submitting" || phase === "retrying"
+            ? "Generating…"
+            : phase === "reconnecting" || phase === "checking"
+              ? "Checking…"
+              : "Generate image"}
         </button>
+        {notice && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-3 rounded-md border border-[var(--border,#e2e8f0)] bg-[var(--muted,#f1f5f9)] p-3 text-sm"
+          >
+            {notice}
+            {phase === "paused" && (
+              <button
+                type="button"
+                onClick={checkStatus}
+                className="ml-2 font-medium text-[var(--primary,#2563eb)] underline"
+              >
+                Check status
+              </button>
+            )}
+          </div>
+        )}
         {genError && (
           <div className="mt-3 rounded-md border border-red-300 bg-red-50 p-3 text-sm text-red-700">
             {genError}
+            {phase === "unconfirmed" && (
+              <button
+                type="button"
+                onClick={checkAgain}
+                className="ml-2 font-medium underline"
+              >
+                Check again
+              </button>
+            )}
           </div>
         )}
       </div>
