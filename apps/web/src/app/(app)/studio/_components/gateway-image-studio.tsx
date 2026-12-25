@@ -31,6 +31,15 @@ import {
   submitAttempt,
   type GenerationAttempt,
 } from "@/lib/gateway-generation";
+import {
+  TONE_BADGE_CLASS,
+  TONE_PANEL_CLASS,
+  isGeneratingJobStatus,
+  isTerminalJobStatus,
+  jobNotice,
+  presentJobStatus,
+  presentResult,
+} from "@/lib/gateway-status";
 
 const IMAGE_TASK = "image.generate";
 
@@ -46,18 +55,18 @@ type Phase =
 
 const BUSY_PHASES: ReadonlySet<Phase> = new Set(["submitting", "retrying", "reconnecting", "checking"]);
 
+// Transient, request-level messages only. Anything describing a JOB's state comes
+// from `presentJobStatus` / `jobNotice` (lib/gateway-status.ts), never from here.
 const MSG = {
   retrying: "Connection interrupted — safely checking on your request…",
   reconnecting: "This image is already being created. Reconnecting to it…",
   checking: "Checking on your image…",
-  replayed:
-    "This image was already requested, so we're showing the existing result — you weren't charged twice.",
-  replayedReady:
-    "Your image is ready. It was already being created, so it wasn't generated (or charged) twice.",
   unconfirmed:
     "We couldn't confirm whether your image was created — it may still be in progress. Check again to find out; it won't create a second image.",
   paused:
     "Status checks paused. Your image may still be generating — it will appear in your history when it's ready.",
+  pausedRecovering:
+    "Status checks paused. We're still working to recover your generated image — check again in a little while.",
   lost: "We can't check on this image any more. If it was created, it will appear in your generation history.",
   keyReused: "Something changed while we were sending your request. Please press Generate again.",
 } as const;
@@ -132,6 +141,8 @@ export function GatewayImageStudio() {
     jobId: string;
     location: string | null;
     retryAfter: string | null;
+    replayed: boolean;
+    lastStatus: string; // last observed job status (e.g. running / recovering)
   } | null>(null);
   const lifecycleRef = useRef<AbortController | null>(null);
 
@@ -219,22 +230,30 @@ export function GatewayImageStudio() {
   const canGenerate =
     !busy && description.trim().length > 0 && verifiedImageModels.length > 0;
 
-  /** The job's outcome is known: show it, close the attempt (its key is retired). */
+  /** The job reached a TERMINAL status: show it, close the attempt (its key is
+   *  retired). The notice always describes the job's actual status. */
   const settle = useCallback(
-    (settled: GatewayJob, message: string | null) => {
+    (settled: GatewayJob, replayed: boolean) => {
       unresolvedRef.current = null;
       pendingPollRef.current = null;
       setJob(settled);
-      setNotice(message);
+      setNotice(jobNotice(settled.status, { replayed }));
       setPhase("idle");
       void loadHistory();
     },
     [loadHistory],
   );
 
-  /** Watch an existing job (HTTP 202). Read-only: never submits a generation. */
+  /** Monitor an existing job until it is terminal (CS-4.1b.5.1 F3: `recovering` is
+   *  not terminal). Read-only: never submits a generation, never mints a key. */
   const startPolling = useCallback(
-    (jobId: string, location: string | null, retryAfter: string | null) => {
+    (
+      jobId: string,
+      location: string | null,
+      retryAfter: string | null,
+      replayed: boolean,
+      lastSeenStatus: string,
+    ) => {
       if (pollRef.current?.jobId === jobId) return; // one loop per job
       pollRef.current?.controller.abort();
       const controller = new AbortController();
@@ -242,7 +261,11 @@ export function GatewayImageStudio() {
         once: true,
       });
       pollRef.current = { jobId, controller };
-      pendingPollRef.current = { jobId, location, retryAfter };
+      let lastStatus = lastSeenStatus;
+      const remember = () => {
+        pendingPollRef.current = { jobId, location, retryAfter, replayed, lastStatus };
+      };
+      remember();
       setPhase("reconnecting");
       void (async () => {
         const outcome = await pollUntilSettled(jobId, location, retryAfter, {
@@ -250,16 +273,26 @@ export function GatewayImageStudio() {
           signal: controller.signal,
           onCheck: () => {
             setPhase("checking");
-            setNotice(MSG.checking);
+            if (isGeneratingJobStatus(lastStatus)) setNotice(MSG.checking);
+          },
+          onUpdate: (current) => {
+            lastStatus = current.status;
+            remember();
+            if (!isGeneratingJobStatus(current.status)) {
+              // e.g. `recovering`: show what exists and keep monitoring.
+              setJob(current);
+              setNotice(jobNotice(current.status, { replayed }));
+            }
           },
         });
         if (pollRef.current?.controller === controller) pollRef.current = null;
         if (outcome.kind === "cancelled") return;
         if (outcome.kind === "settled") {
-          settle(outcome.job, MSG.replayedReady);
+          settle(outcome.job, replayed);
         } else if (outcome.kind === "paused") {
-          setPhase("paused"); // NOT a failure: the job may still be running
-          setNotice(MSG.paused);
+          // NOT a failure: the same job may still finish; "Check status" resumes it.
+          setPhase("paused");
+          setNotice(lastStatus === "recovering" ? MSG.pausedRecovering : MSG.paused);
         } else {
           unresolvedRef.current = null;
           pendingPollRef.current = null;
@@ -291,12 +324,26 @@ export function GatewayImageStudio() {
             setNotice(MSG.retrying);
           },
         });
-        if (submission.httpStatus === 202 || submission.job.status === "running") {
-          setNotice(MSG.reconnecting);
-          startPolling(submission.job.id, submission.location, submission.retryAfter);
+        const submitted = submission.job;
+        if (submission.httpStatus === 202 || !isTerminalJobStatus(submitted.status)) {
+          // Running, or e.g. `recovering` (storage/accounting still pending): keep
+          // monitoring the SAME job rather than treating it as finished.
+          if (isGeneratingJobStatus(submitted.status)) {
+            setNotice(submitted.replayed ? MSG.reconnecting : MSG.checking);
+          } else {
+            setJob(submitted);
+            setNotice(jobNotice(submitted.status, { replayed: submitted.replayed }));
+          }
+          startPolling(
+            submitted.id,
+            submission.location,
+            submission.retryAfter,
+            submitted.replayed,
+            submitted.status,
+          );
           return;
         }
-        settle(submission.job, submission.job.replayed ? MSG.replayed : null);
+        settle(submitted, submitted.replayed);
       } catch (e) {
         if (e instanceof GenerationCancelledError) return;
         if (e instanceof SubmissionUnconfirmedError) {
@@ -347,8 +394,14 @@ export function GatewayImageStudio() {
   const checkStatus = useCallback(() => {
     const pending = pendingPollRef.current;
     if (!pending) return;
-    setNotice(MSG.checking);
-    startPolling(pending.jobId, pending.location, pending.retryAfter);
+    if (isGeneratingJobStatus(pending.lastStatus)) setNotice(MSG.checking);
+    startPolling(
+      pending.jobId,
+      pending.location,
+      pending.retryAfter,
+      pending.replayed,
+      pending.lastStatus,
+    );
   }, [startPolling]);
 
   return (
@@ -558,24 +611,24 @@ export function GatewayImageStudio() {
           <div className="mb-3 flex items-center gap-2">
             <h2 className="text-sm font-semibold">Result</h2>
             <span
+              data-status={job.status}
               className={`rounded px-2 py-0.5 text-xs ${
-                job.status === "succeeded"
-                  ? "bg-green-100 text-green-800"
-                  : job.status === "partial"
-                    ? "bg-amber-100 text-amber-800"
-                    : "bg-red-100 text-red-800"
+                TONE_BADGE_CLASS[presentJobStatus(job.status).tone]
               }`}
             >
-              {job.status}
+              {presentJobStatus(job.status).label}
             </span>
           </div>
           {job.explanation && (
             <p className="mb-3 text-sm text-[var(--muted-foreground,#64748b)]">{job.explanation}</p>
           )}
           <div className="grid gap-4 sm:grid-cols-2">
-            {job.results.map((r) => (
+            {job.results.map((r) => {
+              const result = presentResult(r);
+              const showImage = result.hasImage && Boolean(r.image_url);
+              return (
               <div key={r.model_id} className="rounded-md border border-[var(--border,#e2e8f0)] p-3">
-                {r.status === "succeeded" && r.image_url ? (
+                {showImage ? (
                   // eslint-disable-next-line @next/next/no-img-element
                   <img
                     src={mediaUrl(r.image_url) ?? undefined}
@@ -583,8 +636,11 @@ export function GatewayImageStudio() {
                     className="mb-2 w-full rounded"
                   />
                 ) : (
-                  <div className="mb-2 rounded bg-red-50 p-3 text-sm text-red-700">
-                    {r.error || "This model didn't return an image."}
+                  <div
+                    data-phase={r.phase ?? r.status}
+                    className={`mb-2 rounded p-3 text-sm ${TONE_PANEL_CLASS[result.tone]}`}
+                  >
+                    <span className="font-medium">{result.label}.</span> {result.message}
                   </div>
                 )}
                 <dl className="text-xs text-[var(--muted-foreground,#64748b)]">
@@ -603,7 +659,7 @@ export function GatewayImageStudio() {
                     <div><span className="font-medium">Tokens used:</span> {r.usage_tokens.toLocaleString()}</div>
                   )}
                 </dl>
-                {r.status === "succeeded" && r.image_url && (
+                {showImage && (
                   <a
                     href={mediaUrl(r.image_url) ?? undefined}
                     target="_blank"
@@ -614,7 +670,8 @@ export function GatewayImageStudio() {
                   </a>
                 )}
               </div>
-            ))}
+              );
+            })}
           </div>
           <p className="mt-3 text-xs text-[var(--muted-foreground,#64748b)]">
             Saved to your generation history below. Opening generated images in the layer editor and
@@ -639,7 +696,12 @@ export function GatewayImageStudio() {
                     <div className="h-10 w-10 rounded bg-[var(--muted,#f1f5f9)]" />
                   )}
                   <span className="flex-1 truncate">{h.explanation || h.task}</span>
-                  <span className="text-xs text-[var(--muted-foreground,#64748b)]">{h.status}</span>
+                  <span
+                    data-status={h.status}
+                    className="text-xs text-[var(--muted-foreground,#64748b)]"
+                  >
+                    {presentJobStatus(h.status).label}
+                  </span>
                 </li>
               );
             })}

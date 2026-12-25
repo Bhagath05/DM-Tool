@@ -5429,6 +5429,9 @@ export interface GatewayModelResult {
   model_id: string;
   provider: string;
   status: string;
+  /** CS-4.1a lifecycle phase (absent on older rows); see `lib/gateway-status.ts`. */
+  phase?: string | null;
+  accounting?: string | null;
   error: string | null;
   duration_ms: number | null;
   cost_cents: number | null;

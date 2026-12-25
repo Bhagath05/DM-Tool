@@ -204,6 +204,10 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # CS-4.1b.5.1 (F1) — the web app calls the API cross-origin, so browser JS can
+    # only read non-safelisted response headers that are explicitly exposed. The
+    # gateway's 202 polling contract (CS-4.1b.3) relies on these two.
+    expose_headers=["Location", "Retry-After"],
 )
 
 # Phase S1.4 — global per-IP rate limit. Mounted AFTER CORS so OPTIONS

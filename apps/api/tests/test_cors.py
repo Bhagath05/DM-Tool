@@ -22,6 +22,7 @@ def _client() -> TestClient:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["Location", "Retry-After"],
     )
 
     @app.get("/api/v1/users/me")
@@ -62,3 +63,63 @@ def test_lookalike_origins_are_rejected():
         r = _preflight(client, bad)
         # No allow-origin header echoed → browser blocks it.
         assert r.headers.get("access-control-allow-origin") is None, bad
+
+
+# ---------------------------------------------------------------------------
+# CS-4.1b.5.1 (F1) — the REAL app's CORS config (not the replica above) must
+# expose the gateway's polling headers to cross-origin browser JS, without
+# changing anything else about the CORS regime.
+# ---------------------------------------------------------------------------
+def _real_app_client() -> TestClient:
+    from aicmo.main import app
+
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def _exposed(response) -> set[str]:
+    raw = response.headers.get("access-control-expose-headers") or ""
+    return {h.strip().lower() for h in raw.split(",") if h.strip()}
+
+
+def test_real_app_exposes_polling_headers_to_allowed_origins():
+    origin = "http://localhost:3000"  # default API_CORS_ORIGINS
+    r = _real_app_client().get("/health", headers={"Origin": origin})
+    assert r.headers.get("access-control-allow-origin") == origin
+    assert r.headers.get("access-control-allow-credentials") == "true"
+    assert {"location", "retry-after"} <= _exposed(r)
+
+
+def test_real_app_vercel_regex_origin_also_gets_the_exposed_headers():
+    origin = "https://dm-tool-2ilhskuly-dmt-ool.vercel.app"
+    r = _real_app_client().get("/health", headers={"Origin": origin})
+    assert r.headers.get("access-control-allow-origin") == origin
+    assert {"location", "retry-after"} <= _exposed(r)
+
+
+def test_real_app_disallowed_origins_still_get_no_allow_origin():
+    # Starlette attaches its static "simple" headers (Allow-Credentials — already the
+    # case before F1 — and now Expose-Headers) to every response that carries an
+    # Origin, but Access-Control-Allow-Origin ONLY for allowed origins. Without it the
+    # browser rejects the whole response, so a disallowed origin can read nothing.
+    for bad in ("https://evil.vercel.app", "https://dm-tool.evil.com"):
+        r = _real_app_client().get("/health", headers={"Origin": bad})
+        assert r.headers.get("access-control-allow-origin") is None, bad
+
+
+def test_real_app_preflight_is_unchanged():
+    # Methods, request headers (incl. the CS-4.1b idempotency header) and
+    # credentials behave exactly as before the expose_headers addition.
+    r = _real_app_client().options(
+        "/api/v1/creative/gateway/generations",
+        headers={
+            "Origin": "http://localhost:3000",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,idempotency-key,x-organization-id",
+        },
+    )
+    assert r.status_code == 200
+    assert r.headers.get("access-control-allow-origin") == "http://localhost:3000"
+    assert r.headers.get("access-control-allow-credentials") == "true"
+    assert "POST" in (r.headers.get("access-control-allow-methods") or "")
+    allowed = (r.headers.get("access-control-allow-headers") or "").lower()
+    assert "idempotency-key" in allowed and "x-organization-id" in allowed

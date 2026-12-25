@@ -14,6 +14,7 @@
 
 import { ApiError } from "./api";
 import type { GatewayGenerateRequest, GatewayJob, GatewaySubmission } from "./api";
+import { isTerminalJobStatus } from "./gateway-status";
 
 // --- Submission policy --------------------------------------------------------
 /** Above the server executor's worst case (~140 s); a generation normally takes
@@ -181,8 +182,8 @@ export async function submitAttempt(
 }
 
 export type PollOutcome =
-  | { kind: "settled"; job: GatewayJob }
-  | { kind: "paused" } // window elapsed while still running — NOT a failure
+  | { kind: "settled"; job: GatewayJob } // a genuinely terminal status
+  | { kind: "paused" } // window elapsed while still running/recovering — NOT a failure
   | { kind: "lost" } // the job is no longer visible to this user (401/403/404)
   | { kind: "cancelled" };
 
@@ -190,16 +191,20 @@ export interface PollDeps {
   poll: (location: string | null, jobId: string) => Promise<GatewayJob>;
   signal: AbortSignal;
   onCheck?: () => void;
+  /** Every non-terminal state observed (e.g. `recovering`), so the UI can show it. */
+  onUpdate?: (job: GatewayJob) => void;
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   now?: () => number;
   windowMs?: number;
 }
 
 /**
- * Check a running job until it settles, the bounded window elapses, or the caller
- * cancels. Read-only: it only ever GETs the job and can never submit a generation.
- * Waits `Retry-After` (clamped) before each check. Transient check failures are
- * tolerated within the window; losing access ends it.
+ * Check a job until it reaches a genuinely TERMINAL status (CS-4.1b.5.1 F3:
+ * `recovering` and unknown statuses are not terminal — recovery can still finish
+ * successfully), the bounded window elapses, or the caller cancels. Read-only: it
+ * only ever GETs the job and can never submit a generation. Waits `Retry-After`
+ * (clamped) before each check. Transient check failures are tolerated within the
+ * window; losing access ends it.
  */
 export async function pollUntilSettled(
   jobId: string,
@@ -218,7 +223,8 @@ export async function pollUntilSettled(
     deps.onCheck?.();
     try {
       const job = await deps.poll(location, jobId);
-      if (job.status !== "running") return { kind: "settled", job };
+      if (isTerminalJobStatus(job.status)) return { kind: "settled", job };
+      deps.onUpdate?.(job);
     } catch (err) {
       if (err instanceof ApiError && [401, 403, 404].includes(err.status)) {
         return { kind: "lost" };

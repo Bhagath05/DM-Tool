@@ -10,6 +10,7 @@ import { ApiError, type GatewayGenerateRequest, type GatewayJob, type GatewaySub
 import {
   GenerationCancelledError,
   POLL_DEFAULT_INTERVAL_S,
+  POLL_WINDOW_MS,
   SUBMIT_MAX_ATTEMPTS,
   SubmissionUnconfirmedError,
   attemptFor,
@@ -269,8 +270,8 @@ describe("pollUntilSettled", () => {
     expect(clock.sleepFn.mock.calls.map((c) => c[0])).toEqual([5_000, 5_000]);
   });
 
-  it.each(["failed", "outcome_unknown", "recovering", "partial"])(
-    "treats %s as settled (no more checks)", async (status) => {
+  it.each(["succeeded", "partial", "failed", "outcome_unknown"])(
+    "treats the terminal status %s as settled (no more checks)", async (status) => {
       const poll = vi.fn().mockResolvedValue(job(status));
       const outcome = await pollUntilSettled(JOB_ID, null, "2", {
         poll, signal: new AbortController().signal, ...fakeClock(),
@@ -279,6 +280,55 @@ describe("pollUntilSettled", () => {
       expect(poll).toHaveBeenCalledTimes(1);
     },
   );
+
+  // CS-4.1b.5.1 (F3) — recovery can still succeed or fail, so it must keep monitoring.
+  it.each([
+    ["succeeded", ["running", "recovering", "succeeded"]],
+    ["failed", ["running", "recovering", "failed"]],
+    ["outcome_unknown", ["recovering", "recovering", "outcome_unknown"]],
+  ])("keeps checking through recovering until it is terminal (→ %s)", async (final, sequence) => {
+    const poll = vi.fn();
+    for (const s of sequence) poll.mockResolvedValueOnce(job(s));
+    const onUpdate = vi.fn();
+    const outcome = await pollUntilSettled(JOB_ID, null, "2", {
+      poll, onUpdate, signal: new AbortController().signal, ...fakeClock(),
+    });
+    expect(outcome).toEqual({ kind: "settled", job: job(final) });
+    expect(poll).toHaveBeenCalledTimes(sequence.length);
+    // Every non-terminal state is reported (so the UI can show it); the terminal one is not.
+    expect(onUpdate.mock.calls.map(([j]) => (j as GatewayJob).status)).toEqual(sequence.slice(0, -1));
+  });
+
+  it("treats an unknown future status as non-terminal: keeps checking, never 'settled'", async () => {
+    const poll = vi.fn()
+      .mockResolvedValueOnce(job("reticulating"))
+      .mockResolvedValueOnce(job("succeeded"));
+    const outcome = await pollUntilSettled(JOB_ID, null, "2", {
+      poll, signal: new AbortController().signal, ...fakeClock(),
+    });
+    expect(outcome).toEqual({ kind: "settled", job: job("succeeded") });
+    expect(poll).toHaveBeenCalledTimes(2);
+  });
+
+  it("a recovery outlasting the window pauses (not a failure) within the same bound", async () => {
+    const poll = vi.fn().mockResolvedValue(job("recovering"));
+    const outcome = await pollUntilSettled(JOB_ID, null, "2", {
+      poll, signal: new AbortController().signal, ...fakeClock(),
+    });
+    expect(outcome).toEqual({ kind: "paused" });
+    expect(poll).toHaveBeenCalledTimes(POLL_WINDOW_MS / 2_000); // unchanged 3-minute window
+  });
+
+  it.each([401, 403, 404])("losing access during recovery stops checking (%i)", async (status) => {
+    const poll = vi.fn()
+      .mockResolvedValueOnce(job("recovering"))
+      .mockRejectedValueOnce(new ApiError("gone", status, null));
+    const outcome = await pollUntilSettled(JOB_ID, null, "2", {
+      poll, signal: new AbortController().signal, ...fakeClock(),
+    });
+    expect(outcome).toEqual({ kind: "lost" });
+    expect(poll).toHaveBeenCalledTimes(2);
+  });
 
   it("is bounded: pauses when the window elapses, without implying failure", async () => {
     const poll = vi.fn().mockResolvedValue(job("running"));

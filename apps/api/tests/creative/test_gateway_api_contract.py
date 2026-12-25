@@ -165,6 +165,26 @@ async def test_polling_url_is_tenant_scoped(http_env):
         assert "image_url" not in denied.text and "running" not in denied.text
 
 
+@pytest.mark.asyncio
+async def test_running_replay_exposes_polling_headers_to_the_browser(http_env):
+    """CS-4.1b.5.1 (F1): the web app is cross-origin, so the 202 polling headers are
+    only readable by browser JS if CORS exposes them on this very response."""
+    ws = await http_env.workspace("cors")
+    _as_user(ws.user_id)
+    key = _key()
+    await _seed_keyed_job(_tenant_of(ws), key, status="running")
+    origin = "http://localhost:3000"  # default API_CORS_ORIGINS
+    async with _client() as c:
+        r = await c.post(
+            _URL, headers=_hdr(ws, extra={"Idempotency-Key": key, "Origin": origin}), json=_BODY
+        )
+    assert r.status_code == 202, r.text
+    assert r.headers["access-control-allow-origin"] == origin
+    exposed = {h.strip().lower() for h in r.headers["access-control-expose-headers"].split(",")}
+    assert {"location", "retry-after"} <= exposed
+    assert r.headers["location"] and r.headers["retry-after"] == str(gw_router.POLL_RETRY_AFTER_S)
+
+
 def test_poll_path_honours_the_mount_prefix_and_root_path():
     from aicmo.main import app
 
