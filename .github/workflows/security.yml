@@ -130,10 +130,12 @@ jobs:
   # (tests/tenancy) PLUS the real-PostgreSQL Business DNA economics
   # isolation, persistence (no-overwrite / re-analysis), migration
   # reversibility, and authenticated API read/write-path tenant-isolation
-  # tests (tests/business_dna). All MUST pass for every commit. The CI
-  # database is migrated to head first so the PG-gated tests actually
-  # execute — they self-skip when no database is reachable, which would
-  # otherwise hide a regression.
+  # tests (tests/business_dna), PLUS the Creative Gateway idempotency suite
+  # (tests/creative/test_gateway*: unique-index + concurrency, service and
+  # HTTP contract, tenant/brand isolation, durable recovery). All MUST pass
+  # for every commit. The CI database is migrated to head first so the
+  # PG-gated tests actually execute — they self-skip when no database is
+  # reachable, which would otherwise hide a regression.
   # ---------------------------------------------------------------
   tenant-invariants:
     name: Backend integration (tenancy, Business DNA, async generation)
@@ -203,8 +205,10 @@ jobs:
         # live Redis in place, so the real async generation path (202 -> ARQ
         # worker -> job status) EXECUTES instead of self-skipping. Model
         # registration, tenant-isolation invariants, Business DNA, the five
-        # generation workflows, the ARQ queue harness and the security unit
-        # tests. JUnit XML feeds the skip-guard and the uploaded artifact.
+        # generation workflows, the ARQ queue harness, the security unit
+        # tests and the Creative Gateway idempotency suite (explicit files —
+        # not all of tests/creative). JUnit XML feeds the skip-guards and the
+        # uploaded artifact.
         run: >-
           uv run pytest
           tests/db/test_model_registration_complete.py
@@ -213,6 +217,12 @@ jobs:
           tests/generation
           tests/queue
           tests/security
+          tests/creative/test_gateway.py
+          tests/creative/test_gateway_cs3.py
+          tests/creative/test_gateway_cs41a.py
+          tests/creative/test_gateway_idempotency_service.py
+          tests/creative/test_gateway_idempotency_index_pg.py
+          tests/creative/test_gateway_api_contract.py
           -v --junitxml=backend-junit.xml
       - name: Assert the strategist async test executed (fail if skipped)
         # A skipped async integration test must NOT count as success: without
@@ -239,6 +249,42 @@ jobs:
           if hit.find("failure") is not None or hit.find("error") is not None:
               print(f"::error::{name} did not pass"); sys.exit(1)
           print(f"OK: {name} executed and passed")
+          PY
+      - name: Assert the Creative Gateway PostgreSQL tests executed (fail if skipped)
+        # The PG-backed gateway modules self-skip when no database is reachable,
+        # and pytest still exits 0. Fail the job unless every required module is
+        # in the report and no gateway test was skipped, failed or errored. Runs
+        # even if the suite step failed, so the diagnostic is always emitted.
+        if: ${{ always() }}
+        run: |
+          uv run python - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          PREFIX = "tests.creative.test_gateway"
+          REQUIRED = (
+              "tests.creative.test_gateway_idempotency_index_pg",
+              "tests.creative.test_gateway_idempotency_service",
+              "tests.creative.test_gateway_api_contract",
+              "tests.creative.test_gateway_cs41a",
+          )
+          try:
+              root = ET.parse("backend-junit.xml").getroot()
+          except FileNotFoundError:
+              print("::error::backend-junit.xml missing — the test suite did not run"); sys.exit(1)
+          cases = [tc for tc in root.iter("testcase") if tc.get("classname", "").startswith(PREFIX)]
+          modules = {".".join(tc.get("classname", "").split(".")[:3]) for tc in cases}
+          missing = [m for m in REQUIRED if m not in modules]
+          if missing:
+              print("::error::Creative Gateway modules missing from the JUnit report: " + ", ".join(missing)); sys.exit(1)
+          skipped = [f"{tc.get('classname')}::{tc.get('name')}" for tc in cases if tc.find("skipped") is not None]
+          if skipped:
+              print(f"::error::{len(skipped)} Creative Gateway test(s) SKIPPED — PostgreSQL not wired in CI")
+              for name in skipped[:20]:
+                  print(f"  {name}")
+              sys.exit(1)
+          failed = [tc for tc in cases if tc.find("failure") is not None or tc.find("error") is not None]
+          if failed:
+              print(f"::error::{len(failed)} Creative Gateway test(s) did not pass"); sys.exit(1)
+          print(f"OK: {len(cases)} Creative Gateway tests in {len(modules)} modules executed and passed, none skipped")
           PY
       - name: Upload backend test report
         if: ${{ always() }}
