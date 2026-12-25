@@ -582,11 +582,20 @@ class _Workspace:
     brand_id: uuid.UUID
 
 
-def _client() -> httpx.AsyncClient:
+def _unique_ip() -> str:
+    b = uuid.uuid4().bytes
+    return f"10.{b[0]}.{b[1]}.{b[2] or 1}"
+
+
+def _client(ip: str | None = None) -> httpx.AsyncClient:
+    """CS-4.3.1: each client gets its own address (unless pinned), so tests never
+    share the per-IP rate-limit bucket the gateway POST now counts against."""
     from aicmo.main import app
 
     return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+        transport=httpx.ASGITransport(
+            app=app, raise_app_exceptions=False, client=(ip or _unique_ip(), 50000)
+        ),
         base_url="https://testserver",
         headers={"origin": "https://dm-tool-web.vercel.app"},
     )
@@ -640,12 +649,16 @@ async def http_env(monkeypatch):
     orgs: list[uuid.UUID] = []
     users: list[uuid.UUID] = []
 
-    async def workspace(tag: str) -> _Workspace:
+    async def workspace(tag: str, *, user_id: uuid.UUID | None = None) -> _Workspace:
         async with SessionLocal() as s:
-            user = User(
-                id=uuid.uuid4(), email=f"{tag}-{uuid.uuid4().hex[:6]}@t.local", status="active"
-            )
-            s.add(user)
+            if user_id is not None:  # a further workspace for an existing user
+                user = await s.get(User, user_id)
+                assert user is not None
+            else:
+                user = User(
+                    id=uuid.uuid4(), email=f"{tag}-{uuid.uuid4().hex[:6]}@t.local", status="active"
+                )
+                s.add(user)
             await s.flush()
             result = await orgs_service.create_workspace(
                 s,

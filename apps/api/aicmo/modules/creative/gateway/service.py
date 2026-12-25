@@ -38,6 +38,7 @@ import base64
 import binascii
 import hashlib
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -79,6 +80,12 @@ from aicmo.modules.creative.storage.registry import get_storage_backend
 from aicmo.tenancy.context import TenantContext
 
 log = structlog.get_logger()
+
+# CS-4.3.1 — an admission check for a NEWLY created job (e.g. the per-user rate
+# limit). Called after the job row is inserted but BEFORE the T0 commit, so a
+# rejection rolls the claim back: no job row, no provider call. Never called for
+# replays, conflicts or same-key race losers.
+Admission = Callable[[], Awaitable[None]]
 
 # --- per-operation phases -------------------------------------------------
 PHASE_PREPARED = "prepared"
@@ -375,6 +382,18 @@ async def _safe_rollback(session: AsyncSession) -> None:
         log.warning("gateway.rollback_failed")
 
 
+async def _admit_or_rollback(session: AsyncSession, admission: Admission | None) -> None:
+    """Run the admission check inside the still-open claim transaction; on ANY
+    failure roll the uncommitted job insert back and re-raise (no partial job)."""
+    if admission is None:
+        return
+    try:
+        await admission()
+    except BaseException:
+        await _safe_rollback(session)
+        raise
+
+
 async def _sleep(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
@@ -401,6 +420,7 @@ async def run_generation(
     model_ids: list[str] | None,
     aspect_ratio: str | None,
     resolution: str | None,
+    admission: Admission | None = None,
 ) -> CreativeGenerationJob:
     brand_id = tenant.brand_id
     if brand_id is None:
@@ -429,6 +449,7 @@ async def run_generation(
     )
     session.add(job)
     await session.flush()
+    await _admit_or_rollback(session, admission)
     # T0 — every operation is durable as `prepared` before any provider call.
     await session.commit()
     ref = _JobRef(id=job_id, organization_id=tenant.organization_id, brand_id=brand_id)
@@ -521,6 +542,7 @@ async def submit_generation(
     aspect_ratio: str | None,
     resolution: str | None,
     idempotency_key: str | None,
+    admission: Admission | None = None,
 ) -> GenerationSubmission:
     """Create-or-replay a generation for ``idempotency_key``.
 
@@ -540,6 +562,7 @@ async def submit_generation(
             model_ids=model_ids,
             aspect_ratio=aspect_ratio,
             resolution=resolution,
+            admission=admission,
         )
         return GenerationSubmission(job=job, replayed=False)
 
@@ -588,6 +611,11 @@ async def submit_generation(
             key=idempotency_key,
             fingerprint=fingerprint,
         )
+        if created:
+            # Only the request that actually created the job is admitted; a
+            # rejection here leaves no job, so a same-key loser blocked on the
+            # unique index proceeds (and is admitted or rejected the same way).
+            await _admit_or_rollback(session, admission)
         # T0 — committed before any provider call (owner) or before reading the
         # winner (loser). A loser's INSERT waited for the winner to commit or abort.
         await session.commit()

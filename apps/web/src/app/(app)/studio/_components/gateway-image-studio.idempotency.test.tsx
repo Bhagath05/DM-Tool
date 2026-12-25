@@ -664,3 +664,21 @@ describe("FF-6 — paused wording follows the last observed status", () => {
     expect(submitMock).toHaveBeenCalledTimes(1);
   });
 });
+
+// =========================================================================
+//  CS-4.3.1 — a rate-limited request gets accurate, plain-language copy
+// =========================================================================
+describe("CS-4.3.1 — rate limiting", () => {
+  it("explains a 429 as 'too quickly', not as a plan limit, and does not retry", async () => {
+    submitMock.mockRejectedValue(new ApiError("Too many requests. Try again in a minute.", 429, null));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(
+      await screen.findByText(/you're generating too quickly — please wait a minute and try again/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/plan's generation limit/i)).not.toBeInTheDocument();
+    expect(submitMock).toHaveBeenCalledTimes(1); // a 429 is never retried automatically
+    expect(pollJobMock).not.toHaveBeenCalled();
+  });
+});

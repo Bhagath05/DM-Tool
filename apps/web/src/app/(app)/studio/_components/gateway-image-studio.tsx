@@ -81,7 +81,7 @@ function submitErrorMessage(e: unknown): string {
     if (e.status === 409 && code === "idempotency_key_reused") return MSG.keyReused;
     if (e.status === 409) return e.message || "That request couldn't be scheduled.";
     if (e.status === 403) return "You don't have permission to generate creatives in this workspace.";
-    if (e.status === 429) return "You've reached your plan's generation limit for this period.";
+    if (e.status === 429) return "You're generating too quickly — please wait a minute and try again.";
     if (e.status === 400) return "Something went wrong sending your request. Please press Generate again.";
     return e.message || "Generation failed. Please try again.";
   }

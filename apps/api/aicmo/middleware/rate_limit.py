@@ -15,7 +15,9 @@ Why per-IP and not per-user:
 Scope buckets:
 - "general"  — 300/min per IP, covers all /api/v1/* not in another scope.
 - "gen"      — 60/min per IP, covers AI generation routes (ads/content/
-                visuals/opportunities/bundles/coach/campaigns generate).
+                visuals/opportunities/bundles/coach/campaigns generate, and
+                the Creative Gateway generation POST — method-matched so its
+                polling/history GETs stay in "general").
                 These are expensive on LLM cost and most worth throttling.
 - "public"   — 30/min per IP, covers public unauthenticated routes
                 (landing pages, lead capture endpoints).
@@ -81,10 +83,24 @@ _LIMITS_BY_SCOPE: dict[str, int] = {
 }
 
 
-def _classify(path: str) -> str | None:
-    """Return scope for the path, or None if exempt."""
+# Exact (method, path) → scope, checked before the prefix rules. CS-4.3.1: the
+# Creative Gateway serves generation (POST), history (GET) and status polling
+# (GET /{id}, every ~2 s) under one prefix, so a prefix rule would throttle polling
+# in the paid "gen" bucket. Only the POST that starts a generation is matched.
+_METHOD_SCOPE_RULES: tuple[tuple[str, str, str], ...] = (
+    ("POST", "/api/v1/creative/gateway/generations", "gen"),
+)
+
+
+def _classify(path: str, method: str | None = None) -> str | None:
+    """Return scope for the path (and method), or None if exempt."""
     if path in _SKIP_PATHS:
         return None
+    if method is not None:
+        normalized = path.rstrip("/") or "/"
+        for rule_method, rule_path, scope in _METHOD_SCOPE_RULES:
+            if method.upper() == rule_method and normalized == rule_path:
+                return scope
     for prefix, scope in _SCOPE_RULES:
         if path.startswith(prefix):
             return scope
@@ -134,7 +150,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        scope = _classify(request.url.path)
+        scope = _classify(request.url.path, request.method)
         if scope is None:
             return await call_next(request)
 

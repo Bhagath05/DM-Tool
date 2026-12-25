@@ -15,6 +15,7 @@ from aicmo.config import get_settings
 from aicmo.db.session import get_db
 from aicmo.modules.creative.gateway import idempotency as idem
 from aicmo.modules.creative.gateway import service
+from aicmo.modules.creative.gateway import user_rate_limit
 from aicmo.modules.creative.gateway.registry import catalog
 from aicmo.modules.creative.gateway.schemas import (
     GatewayErrorResponse,
@@ -172,6 +173,16 @@ _POLL_HEADERS = {
             "description": "No verified model for these settings (`{detail}`), or the key "
             "belongs to a different request or user (`{detail, code: idempotency_key_reused}`).",
         },
+        429: {
+            "description": "Rate limited (`{detail, scope}`): `gen` = per-IP generation "
+            "limit, `gen_user` = per-user limit on NEW generations. Retry after "
+            "`Retry-After` seconds. No job was created.",
+            "headers": {"Retry-After": {"schema": {"type": "string"}}},
+        },
+        503: {
+            "description": "The rate limiter (or the database) is unavailable. No job was "
+            "created and no provider was called; safe to retry with the same key.",
+        },
     },
 )
 async def create_generation(
@@ -198,6 +209,14 @@ async def create_generation(
         # Keys are optional until every client sends one (CS-4.1b.4); this event
         # measures how many requests still arrive without one.
         log.info("gateway.idempotency.keyless_request")
+    # CS-4.3.1 — per-user limit, keyed on the authenticated user (never a header).
+    # The service calls it only when this request actually creates a job, so
+    # replays and same-key race losers are not charged.
+    user_uuid = tenant.user_uuid
+
+    async def admit_new_generation() -> None:
+        await user_rate_limit.enforce_user_generation_rate(user_uuid)
+
     try:
         submission = await service.submit_generation(
             session,
@@ -209,7 +228,21 @@ async def create_generation(
             aspect_ratio=payload.aspect_ratio,
             resolution=payload.resolution,
             idempotency_key=idempotency_key,
+            admission=admit_new_generation,
         )
+    except user_rate_limit.UserRateLimitedError as exc:
+        # Same contract as the per-IP middleware's 429.
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={"detail": str(exc), "scope": user_rate_limit.SCOPE},
+            headers={"Retry-After": "60"},
+        )
+    except user_rate_limit.RateLimiterUnavailableError:
+        # Fail closed: no job was created and no provider was called.
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Image generation is temporarily unavailable. Please try again shortly.",
+        ) from None
     except SelectionError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except service.IdempotencyConflictError as exc:

@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
+
+from aicmo.modules.creative.gateway.selection import MAX_MODELS_PER_REQUEST
+
+ModelId = Annotated[str, Field(min_length=1, max_length=100)]
 
 
 class ModelView(BaseModel):
@@ -26,7 +30,12 @@ class GenerateRequest(BaseModel):
     mode: Literal["auto", "manual", "compare"]
     task: Literal["image.generate"] = "image.generate"
     prompt: str = Field(min_length=1, max_length=4000)
-    model_ids: list[str] | None = None
+    # CS-4.3.1 — each listed model is a paid provider call: omit the list, or name
+    # between 1 and MAX_MODELS_PER_REQUEST models. Longer lists (including
+    # duplicates) are rejected, never truncated.
+    model_ids: list[ModelId] | None = Field(
+        default=None, min_length=1, max_length=MAX_MODELS_PER_REQUEST
+    )
     aspect_ratio: str | None = "1:1"
     resolution: str | None = "standard"
 

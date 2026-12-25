@@ -303,6 +303,14 @@ class Settings(BaseSettings):
         default=20,
         description="Per-user daily cap on image renders. Non-negotiable cost governance.",
     )
+    gateway_user_generation_rate_limit: int = Field(
+        default=10,
+        ge=1,
+        description=(
+            "CS-4.3.1: new Creative Gateway generations per user per minute (across all "
+            "of the user's organizations). Replays and status polling are not counted."
+        ),
+    )
     image_default_provider: Literal["openai"] = "openai"
 
     # Phase Social-1 — read-only social intelligence credentials.

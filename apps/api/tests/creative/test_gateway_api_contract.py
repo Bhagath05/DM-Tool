@@ -335,3 +335,384 @@ async def test_concurrent_http_submissions_share_one_job_and_one_provider_call(
             assert _no_poll_headers(r)
     assert calls["n"] == 1  # one paid generation, total
     assert await _count_jobs(ws.org_id) == 1
+
+
+# =========================================================================
+#  CS-4.3.1 — abuse controls: POST-only per-IP limit, per-user limit, one model
+#  per request. Real PostgreSQL limiter; fake provider (no paid call possible).
+# =========================================================================
+_USER_LIMIT = 3  # tests run with a small per-user limit; the default (10) is pinned below
+
+
+@pytest.fixture()
+def frozen_window(monkeypatch):
+    """Pin the limiter's fixed window to one minute so a test can't straddle a
+    window boundary, and stop the 1% opportunistic cleanup mid-test."""
+    from datetime import UTC, datetime
+
+    from aicmo.security import rate_limit as rl
+
+    pinned = datetime.now(UTC).replace(second=0, microsecond=0)
+    monkeypatch.setattr(rl, "_window_start", lambda _now: pinned)
+    monkeypatch.setattr(rl, "_CLEANUP_PROBABILITY", 0.0)
+    return pinned
+
+
+@pytest.fixture()
+def user_limit(monkeypatch):
+    from aicmo.config import get_settings
+
+    monkeypatch.setenv("GATEWAY_USER_GENERATION_RATE_LIMIT", str(_USER_LIMIT))
+    get_settings.cache_clear()
+    return _USER_LIMIT
+
+
+async def _bucket(key: str) -> int:
+    from sqlalchemy import text
+
+    from aicmo.db.session import SessionLocal
+
+    async with SessionLocal() as s:
+        value = await s.scalar(
+            text("SELECT COALESCE(SUM(count), 0) FROM rate_limit_buckets WHERE key = :k"),
+            {"k": key},
+        )
+    return int(value or 0)
+
+
+def _ip_key(ip: str) -> str:
+    from aicmo.middleware import rate_limit as mw
+
+    return mw._bucket_key("gen", ip)
+
+
+def _user_key(user_id: uuid.UUID) -> str:
+    from aicmo.modules.creative.gateway import user_rate_limit
+
+    return user_rate_limit.bucket_key(user_id)
+
+
+def _assert_rate_limited(r, scope: str) -> None:
+    assert r.status_code == 429, r.text
+    assert r.headers["retry-after"] == "60"
+    assert r.json() == {"detail": "Too many requests. Try again in a minute.", "scope": scope}
+
+
+def test_default_per_user_limit_is_ten():
+    from aicmo.config import Settings
+
+    assert Settings.model_fields["gateway_user_generation_rate_limit"].default == 10
+
+
+@pytest.mark.asyncio
+async def test_gateway_post_is_limited_at_60_per_ip_and_counts_before_validation(
+    http_env, frozen_window
+):
+    ws = await http_env.workspace("ip")
+    _as_user(ws.user_id)
+    ip = _harness._unique_ip()
+    async with _client(ip) as c:
+        for _ in range(60):  # invalid bodies: counted by the middleware, no work done
+            assert (await c.post(_URL, headers=_hdr(ws), json={})).status_code == 422
+        r = await c.post(_URL, headers=_hdr(ws, extra={"Idempotency-Key": _key()}), json=_BODY)
+    _assert_rate_limited(r, "gen")
+    assert await _bucket(_ip_key(ip)) == 61
+    assert http_env.calls["n"] == 0 and await _count_jobs(ws.org_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_gateway_polling_and_history_do_not_consume_the_generation_bucket(
+    http_env, frozen_window
+):
+    ws = await http_env.workspace("poll")
+    _as_user(ws.user_id)
+    ip = _harness._unique_ip()
+    async with _client(ip) as c:
+        created = await c.post(
+            _URL, headers=_hdr(ws, extra={"Idempotency-Key": _key()}), json=_BODY
+        )
+        assert created.status_code == 201, created.text
+        job_id = created.json()["id"]
+        for _ in range(70):  # more than the gen limit, all GETs
+            assert (await c.get(f"{_URL}/{job_id}", headers=_hdr(ws))).status_code == 200
+            assert (await c.get(_URL, headers=_hdr(ws))).status_code == 200
+        # The recover POST never calls the provider and stays "general" too.
+        assert (await c.post(f"{_URL}/{job_id}/recover", headers=_hdr(ws))).status_code == 200
+    from aicmo.middleware import rate_limit as mw
+
+    assert await _bucket(_ip_key(ip)) == 1  # only the generation POST
+    assert await _bucket(mw._bucket_key("general", ip)) == 141  # 140 GETs + the recover POST
+
+
+@pytest.mark.asyncio
+async def test_the_ip_limit_is_shared_across_api_processes(http_env):
+    """The bucket lives in PostgreSQL: a separate OS process consuming it is seen here."""
+    import os
+    import subprocess
+    import sys
+    from datetime import UTC, datetime
+
+    ws = await http_env.workspace("proc")
+    _as_user(ws.user_id)
+    ip = _harness._unique_ip()
+    code = (
+        "import asyncio\n"
+        "from aicmo.db.session import SessionLocal\n"
+        "from aicmo.middleware.rate_limit import _bucket_key\n"
+        "from aicmo.security import rate_limit\n"
+        "async def main():\n"
+        f"    key = _bucket_key('gen', {ip!r})\n"
+        "    for _ in range(60):\n"
+        "        async with SessionLocal() as s:\n"
+        "            await rate_limit.consume(s, key=key, limit=10_000)\n"
+        "asyncio.run(main())\n"
+    )
+    for _attempt in range(3):  # retry only if a minute boundary fell inside the test
+        minute = datetime.now(UTC).replace(second=0, microsecond=0)
+        subprocess.run([sys.executable, "-c", code], check=True, env=dict(os.environ), timeout=120)
+        async with _client(ip) as c:
+            r = await c.post(_URL, headers=_hdr(ws, extra={"Idempotency-Key": _key()}), json=_BODY)
+        if datetime.now(UTC).replace(second=0, microsecond=0) == minute:
+            break
+    _assert_rate_limited(r, "gen")
+    assert http_env.calls["n"] == 0
+
+
+@pytest.mark.asyncio
+async def test_per_user_limit_holds_across_ips(http_env, frozen_window, user_limit):
+    ws = await http_env.workspace("u-ip")
+    _as_user(ws.user_id)
+    for _ in range(user_limit):
+        async with _client() as c:  # a fresh IP per request
+            r = await c.post(_URL, headers=_hdr(ws, extra={"Idempotency-Key": _key()}), json=_BODY)
+        assert r.status_code == 201, r.text
+    async with _client() as c:  # yet another IP does not reset the user's bucket
+        r = await c.post(
+            _URL,
+            headers=_hdr(ws, extra={"Idempotency-Key": _key(), "X-Forwarded-For": "1.2.3.4"}),
+            json=_BODY,
+        )
+    _assert_rate_limited(r, "gen_user")
+    # The rejected request left nothing behind and called nothing.
+    assert await _count_jobs(ws.org_id) == user_limit
+    assert http_env.calls["n"] == user_limit
+    assert await _bucket(_user_key(ws.user_id)) == user_limit + 1
+
+
+@pytest.mark.asyncio
+async def test_per_user_limit_is_per_user_within_an_org(http_env, frozen_window, user_limit):
+    ws = await http_env.workspace("u-org")
+    other = await http_env.member(ws, "owner")
+    _as_user(ws.user_id)
+    async with _client() as c:
+        for _ in range(user_limit):
+            assert (
+                await c.post(_URL, headers=_hdr(ws, extra={"Idempotency-Key": _key()}), json=_BODY)
+            ).status_code == 201
+        _assert_rate_limited(
+            await c.post(_URL, headers=_hdr(ws, extra={"Idempotency-Key": _key()}), json=_BODY),
+            "gen_user",
+        )
+    _as_user(other)  # a different member of the same org/brand is unaffected
+    async with _client() as c:
+        r = await c.post(_URL, headers=_hdr(ws, extra={"Idempotency-Key": _key()}), json=_BODY)
+    assert r.status_code == 201, r.text
+
+
+@pytest.mark.asyncio
+async def test_per_user_limit_is_shared_across_the_users_organizations(
+    http_env, frozen_window, user_limit
+):
+    ws1 = await http_env.workspace("u-a")
+    ws2 = await http_env.workspace("u-b", user_id=ws1.user_id)  # same user, another org
+    assert ws1.org_id != ws2.org_id
+    _as_user(ws1.user_id)
+    async with _client() as c:
+        for _ in range(user_limit):
+            assert (
+                await c.post(_URL, headers=_hdr(ws1, extra={"Idempotency-Key": _key()}), json=_BODY)
+            ).status_code == 201
+        r = await c.post(_URL, headers=_hdr(ws2, extra={"Idempotency-Key": _key()}), json=_BODY)
+    _assert_rate_limited(r, "gen_user")
+    assert await _count_jobs(ws2.org_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_one_users_limit_never_affects_another_tenant(http_env, frozen_window, user_limit):
+    a = await http_env.workspace("t-a")
+    b = await http_env.workspace("t-b")
+    _as_user(a.user_id)
+    async with _client() as c:
+        for _ in range(user_limit + 1):
+            await c.post(_URL, headers=_hdr(a, extra={"Idempotency-Key": _key()}), json=_BODY)
+    _as_user(b.user_id)
+    async with _client() as c:
+        r = await c.post(_URL, headers=_hdr(b, extra={"Idempotency-Key": _key()}), json=_BODY)
+    assert r.status_code == 201, r.text
+    assert await _bucket(_user_key(b.user_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_idempotent_replays_are_not_charged_to_the_user(http_env, frozen_window, user_limit):
+    ws = await http_env.workspace("replay")
+    _as_user(ws.user_id)
+    key = _key()
+    async with _client() as c:
+        statuses = [
+            (
+                await c.post(_URL, headers=_hdr(ws, extra={"Idempotency-Key": key}), json=_BODY)
+            ).status_code
+            for _ in range(user_limit + 5)
+        ]
+    assert statuses[0] == 201 and set(statuses[1:]) <= {200, 202}
+    assert await _bucket(_user_key(ws.user_id)) == 1
+    assert http_env.calls["n"] == 1 and await _count_jobs(ws.org_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_new_requests_cannot_exceed_the_user_limit(
+    http_env, frozen_window, user_limit
+):
+    ws = await http_env.workspace("race")
+    _as_user(ws.user_id)
+    async with _client() as c:
+        responses = await asyncio.gather(
+            *(
+                c.post(_URL, headers=_hdr(ws, extra={"Idempotency-Key": _key()}), json=_BODY)
+                for _ in range(user_limit + 5)
+            )
+        )
+    codes = sorted(r.status_code for r in responses)
+    assert codes.count(201) == user_limit and codes.count(429) == 5, codes
+    assert http_env.calls["n"] == user_limit
+    assert await _count_jobs(ws.org_id) == user_limit
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_key_requests_are_charged_once(http_env, frozen_window, user_limit):
+    ws = await http_env.workspace("race-key")
+    _as_user(ws.user_id)
+    key = _key()
+    async with _client() as c:
+        responses = await asyncio.gather(
+            *(
+                c.post(_URL, headers=_hdr(ws, extra={"Idempotency-Key": key}), json=_BODY)
+                for _ in range(user_limit + 5)
+            )
+        )
+    codes = [r.status_code for r in responses]
+    assert codes.count(201) == 1 and 429 not in codes, codes
+    assert await _bucket(_user_key(ws.user_id)) == 1
+    assert http_env.calls["n"] == 1 and await _count_jobs(ws.org_id) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["db_error", "unexpected_http_error"])
+async def test_the_user_limiter_fails_closed(http_env, frozen_window, monkeypatch, failure):
+    from fastapi import HTTPException
+    from sqlalchemy.exc import OperationalError
+
+    from aicmo.modules.creative.gateway import user_rate_limit
+
+    # Break ONLY the per-user limiter's dependencies (the middleware keeps its own).
+    if failure == "db_error":
+
+        class _Unreachable:
+            async def __aenter__(self):
+                raise OperationalError("SELECT 1", {}, Exception("connection refused"))
+
+            async def __aexit__(self, *_exc):
+                return False
+
+        monkeypatch.setattr(user_rate_limit, "SessionLocal", lambda: _Unreachable())
+    else:
+
+        async def broken(*_a, **_k):
+            raise HTTPException(500, "boom")
+
+        monkeypatch.setattr(user_rate_limit, "rate_limit", SimpleNamespace(consume=broken))
+    ws = await http_env.workspace("closed")
+    _as_user(ws.user_id)
+    async with _client() as c:
+        r = await c.post(_URL, headers=_hdr(ws, extra={"Idempotency-Key": _key()}), json=_BODY)
+    assert r.status_code == 503, r.text
+    assert r.json() == {
+        "detail": "Image generation is temporarily unavailable. Please try again shortly."
+    }
+    assert http_env.calls["n"] == 0 and await _count_jobs(ws.org_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_keyless_requests_are_limited_too(http_env, frozen_window, user_limit):
+    ws = await http_env.workspace("keyless")
+    _as_user(ws.user_id)
+    async with _client() as c:
+        codes = [
+            (await c.post(_URL, headers=_hdr(ws), json=_BODY)).status_code
+            for _ in range(user_limit + 1)
+        ]
+    assert codes == [201] * user_limit + [429]
+    assert http_env.calls["n"] == user_limit and await _count_jobs(ws.org_id) == user_limit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_ids",
+    [["gpt-image-2.6-sunburst", "test-image"], ["gpt-image-2.6-sunburst"] * 2, []],
+    ids=["two-models", "duplicate", "empty"],
+)
+async def test_unsafe_model_lists_are_rejected_before_any_work(http_env, frozen_window, model_ids):
+    ws = await http_env.workspace("models")
+    _as_user(ws.user_id)
+    key = _key()
+    async with _client() as c:
+        r = await c.post(
+            _URL,
+            headers=_hdr(ws, extra={"Idempotency-Key": key}),
+            json={**_BODY, "mode": "compare", "model_ids": model_ids},
+        )
+        assert r.status_code == 422, r.text
+        # The same key then works normally: the rejected request left no state behind.
+        ok = await c.post(_URL, headers=_hdr(ws, extra={"Idempotency-Key": key}), json=_BODY)
+    assert ok.status_code == 201, ok.text
+    assert http_env.calls["n"] == 1 and await _count_jobs(ws.org_id) == 1
+    assert await _bucket(_user_key(ws.user_id)) == 1  # the 422 was not charged
+
+
+@pytest.mark.asyncio
+async def test_compare_that_would_run_two_paid_models_is_rejected(
+    http_env, frozen_window, monkeypatch
+):
+    from aicmo.modules.creative.gateway import registry
+
+    real = registry.catalog()[0]
+    second = type(real)(**{**real.__dict__, "model_id": "test-image", "display_name": "Test"})
+    monkeypatch.setattr(registry, "catalog", lambda: [real, second])
+    ws = await http_env.workspace("cmp2")
+    _as_user(ws.user_id)
+    async with _client() as c:
+        r = await c.post(
+            _URL,
+            headers=_hdr(ws, extra={"Idempotency-Key": _key()}),
+            json={**_BODY, "mode": "compare", "model_ids": None},
+        )
+    assert r.status_code == 409, r.text
+    assert "Compare would run 2 models" in r.json()["detail"]
+    assert http_env.calls["n"] == 0 and await _count_jobs(ws.org_id) == 0
+    assert await _bucket(_user_key(ws.user_id)) == 0
+
+
+@pytest.mark.asyncio
+async def test_compare_with_the_single_verified_model_still_runs_one(http_env, frozen_window):
+    ws = await http_env.workspace("cmp1")
+    _as_user(ws.user_id)
+    async with _client() as c:
+        r = await c.post(
+            _URL,
+            headers=_hdr(ws, extra={"Idempotency-Key": _key()}),
+            json={**_BODY, "mode": "compare", "model_ids": None},
+        )
+    assert r.status_code == 201, r.text
+    assert len(r.json()["results"]) == 1
+    assert "Only one verified model is configured" in r.json()["explanation"]
+    assert http_env.calls["n"] == 1
