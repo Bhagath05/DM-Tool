@@ -166,6 +166,12 @@ export function isGeneratingJobStatus(status: string): boolean {
   return status === "running";
 }
 
+/** The image was generated and the backend is still recovering it (saving the image
+ *  or recording its cost). Non-terminal, like `running`. Unknown statuses are neither. */
+export function isRecoveringJobStatus(status: string): boolean {
+  return status === "recovering";
+}
+
 export function presentResult(result: { status: string; phase?: string | null }): ResultStatusPresentation {
   return lookup(RESULT_PHASES, result.phase) ?? lookup(RESULT_STATUSES, result.status) ?? UNKNOWN_RESULT;
 }

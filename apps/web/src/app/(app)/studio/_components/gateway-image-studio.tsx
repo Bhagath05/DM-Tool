@@ -35,6 +35,7 @@ import {
   TONE_BADGE_CLASS,
   TONE_PANEL_CLASS,
   isGeneratingJobStatus,
+  isRecoveringJobStatus,
   isTerminalJobStatus,
   jobNotice,
   presentJobStatus,
@@ -292,7 +293,7 @@ export function GatewayImageStudio() {
         } else if (outcome.kind === "paused") {
           // NOT a failure: the same job may still finish; "Check status" resumes it.
           setPhase("paused");
-          setNotice(lastStatus === "recovering" ? MSG.pausedRecovering : MSG.paused);
+          setNotice(isRecoveringJobStatus(lastStatus) ? MSG.pausedRecovering : MSG.paused);
         } else {
           unresolvedRef.current = null;
           pendingPollRef.current = null;

@@ -9,6 +9,7 @@ import {
   TONE_BADGE_CLASS,
   TONE_PANEL_CLASS,
   isGeneratingJobStatus,
+  isRecoveringJobStatus,
   isTerminalJobStatus,
   jobNotice,
   presentJobStatus,
@@ -57,6 +58,28 @@ describe("presentJobStatus — every backend job status", () => {
   it("only `running` counts as still generating (recovery and unknown statuses do not)", () => {
     for (const s of [...BACKEND_JOB_STATUSES, "__unknown__"]) {
       expect(isGeneratingJobStatus(s), s).toBe(s === "running");
+    }
+  });
+
+  // FF-6 — the recovering classification lives here, not in the component.
+  it("only `recovering` counts as recovering (running, terminal and unknown statuses do not)", () => {
+    for (const s of [...BACKEND_JOB_STATUSES, "__unknown__", "RECOVERING", "", "__proto__"]) {
+      expect(isRecoveringJobStatus(s), s).toBe(s === "recovering");
+    }
+    const p = presentJobStatus("recovering");
+    expect(p.terminal).toBe(false); // recovery can still succeed → keep monitoring
+    expect(p.successful).toBe(false);
+    expect(p.message).not.toMatch(SUCCESS_WORDS);
+  });
+
+  it("each backend status is exactly one of generating / recovering / terminal; unknown is none", () => {
+    for (const s of BACKEND_JOB_STATUSES) {
+      const classes = [isGeneratingJobStatus(s), isRecoveringJobStatus(s), isTerminalJobStatus(s)];
+      expect(classes.filter(Boolean), s).toHaveLength(1);
+    }
+    for (const s of ["queued", "pending", "reticulating", "constructor"]) {
+      expect([isGeneratingJobStatus(s), isRecoveringJobStatus(s), isTerminalJobStatus(s)], s)
+        .toEqual([false, false, false]); // neutral: keep monitoring, no recovery or success wording
     }
   });
 
