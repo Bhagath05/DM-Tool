@@ -81,6 +81,14 @@ function submitErrorMessage(e: unknown): string {
     if (e.status === 409 && code === "idempotency_key_reused") return MSG.keyReused;
     if (e.status === 409) return e.message || "That request couldn't be scheduled.";
     if (e.status === 403) return "You don't have permission to generate creatives in this workspace.";
+    // CS-4.3.3 — fixed copy keyed on the server's error code for the daily cap /
+    // org budget; nothing here computes or estimates limits, credits or costs.
+    if (e.status === 429 && code === "daily_image_limit_reached") {
+      return "You've reached today's image-generation limit. It resets at midnight UTC.";
+    }
+    if (e.status === 402 && code === "org_budget_unverifiable") {
+      return "Image generation is paused for your organization because its spending limit can't be verified yet. Please contact your administrator.";
+    }
     if (e.status === 429) return "You're generating too quickly — please wait a minute and try again.";
     if (e.status === 400) return "Something went wrong sending your request. Please press Generate again.";
     return e.message || "Generation failed. Please try again.";

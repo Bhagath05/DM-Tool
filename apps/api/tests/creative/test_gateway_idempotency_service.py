@@ -190,6 +190,9 @@ async def test_vanished_winner_is_retried_a_bounded_number_of_times(monkeypatch)
     """If the conflicting row disappears before it can be read, the claim is retried
     — bounded — and the provider is never called."""
     inserts = {"n": 0}
+    from tests.creative import reservation_fakes
+
+    reservation_fakes.install(monkeypatch, service)  # fake session: no SQL
 
     async def never_found(session, *, tenant, key):
         return None

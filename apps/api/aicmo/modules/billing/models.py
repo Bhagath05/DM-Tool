@@ -31,6 +31,7 @@ from sqlalchemy import (
     UniqueConstraint,
     desc,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
@@ -327,6 +328,14 @@ class QuotaReservation(Base):
         # Idempotency: exactly one reservation per job → a retried / duplicate /
         # recovered submission can never reserve twice.
         UniqueConstraint("generation_job_id", name="uq_quota_reservation_job"),
+        # CS-4.3.2 (0094) — the same guarantee for a Creative Gateway job; NULLs are
+        # distinct, so each constraint only constrains its own kind of job.
+        UniqueConstraint("creative_generation_job_id", name="uq_quota_reservation_creative_job"),
+        # Exactly one owning job: a legacy generation job OR a gateway job.
+        CheckConstraint(
+            "num_nonnulls(generation_job_id, creative_generation_job_id) = 1",
+            name="ck_quota_reservation_one_job",
+        ),
         CheckConstraint("quantity > 0", name="ck_quota_reservation_qty_positive"),
         CheckConstraint(
             "period_end IS NULL OR period_end > period_start",
@@ -344,6 +353,15 @@ class QuotaReservation(Base):
             "period_start",
             "state",
         ),
+        # CS-4.3.2 (0094) — per-user daily usage lookup (SUM(quantity) for a user +
+        # kind since a day boundary). Partial: legacy rows carry no user.
+        Index(
+            "ix_quota_reservation_user_kind_created",
+            "user_id",
+            "usage_kind",
+            "created_at",
+            postgresql_where=text("user_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -358,10 +376,21 @@ class QuotaReservation(Base):
     brand_id: Mapped[uuid.UUID | None] = mapped_column(
         PgUUID(as_uuid=True), ForeignKey("brands.id", ondelete="SET NULL"), nullable=True
     )
-    generation_job_id: Mapped[uuid.UUID] = mapped_column(
+    # The owning job — exactly one of these two (ck_quota_reservation_one_job).
+    generation_job_id: Mapped[uuid.UUID | None] = mapped_column(
         PgUUID(as_uuid=True),
         ForeignKey("generation_jobs.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
+    )
+    creative_generation_job_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("creative_generation_job.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    # CS-4.3.2 — who the reservation is attributed to (per-user daily limits). Set
+    # by server code from the authenticated tenant, never from client input.
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     usage_kind: Mapped[str] = mapped_column(String(32), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")

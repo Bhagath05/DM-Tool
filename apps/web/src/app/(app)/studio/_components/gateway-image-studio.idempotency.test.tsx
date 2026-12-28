@@ -682,3 +682,42 @@ describe("CS-4.3.1 — rate limiting", () => {
     expect(pollJobMock).not.toHaveBeenCalled();
   });
 });
+
+// =========================================================================
+//  CS-4.3.3 — daily image limit and unverifiable org budget
+// =========================================================================
+describe("CS-4.3.3 — financial reservation rejections", () => {
+  it("explains the daily image limit without inventing numbers, and does not retry", async () => {
+    submitMock.mockRejectedValue(
+      new ApiError("You've reached today's limit of 20 image generations.", 429, {
+        detail: "You've reached today's limit of 20 image generations. It resets at midnight UTC.",
+        scope: "image_daily",
+        code: "daily_image_limit_reached",
+        limit: 20,
+        resets_at: "2026-12-27T00:00:00+00:00",
+      }),
+    );
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(
+      await screen.findByText(/you've reached today's image-generation limit\. it resets at midnight utc\./i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/generating too quickly/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\$|credit|remaining/i)).not.toBeInTheDocument();
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("explains an unverifiable organization budget plainly, and does not retry", async () => {
+    submitMock.mockRejectedValue(
+      new ApiError("paused", 402, { detail: "paused", code: "org_budget_unverifiable" }),
+    );
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(
+      await screen.findByText(/paused for your organization because its spending limit can't be verified/i),
+    ).toBeInTheDocument();
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+});

@@ -322,3 +322,289 @@ def test_orm_declares_the_same_index():
     for name, length in (("idempotency_key", 100), ("request_fingerprint", 128)):
         column = table.c[name]
         assert column.nullable and cast(String, column.type).length == length
+
+
+# =========================================================================
+#  CS-4.3.2 — migration 0094: Creative Gateway jobs can own quota reservations
+#  (schema guarantees only; no code path creates gateway reservations yet).
+# =========================================================================
+_RESERVE = text(
+    "INSERT INTO quota_reservation (organization_id, brand_id, generation_job_id, "
+    "creative_generation_job_id, user_id, usage_kind, quantity, period_start) "
+    "VALUES (:org, :brand, :gen, :cgj, :user, :kind, 1, now()) RETURNING id"
+)
+
+
+@pytest_asyncio.fixture()
+async def owners():
+    """One user, org and brand, plus one legacy generation job and two gateway jobs."""
+    from aicmo.db.session import SessionLocal
+
+    tag = uuid.uuid4().hex[:8]
+    ids = {k: uuid.uuid4() for k in ("user", "org", "brand", "gen", "cgj", "cgj2")}
+    async with SessionLocal() as s:
+        await s.execute(
+            text("INSERT INTO users (id, clerk_user_id, email) VALUES (:i,:c,:e)"),
+            {"i": ids["user"], "c": f"r{tag}", "e": f"r{tag}@t.local"},
+        )
+        await s.execute(
+            text("INSERT INTO organizations (id, slug, name, owner_user_id) VALUES (:i,:s,'O',:u)"),
+            {"i": ids["org"], "s": f"r{tag}", "u": ids["user"]},
+        )
+        await s.execute(
+            text(
+                "INSERT INTO brands (id, organization_id, slug, name, created_by_user_id) "
+                "VALUES (:i,:o,:s,'B',:u)"
+            ),
+            {"i": ids["brand"], "o": ids["org"], "s": f"r{tag}", "u": ids["user"]},
+        )
+        await s.execute(
+            text(
+                "INSERT INTO generation_jobs (id, organization_id, brand_id, created_by_user_id, "
+                "kind, request_payload) VALUES (:i,:o,:b,:u,'content','{}'::jsonb)"
+            ),
+            {"i": ids["gen"], "o": ids["org"], "b": ids["brand"], "u": ids["user"]},
+        )
+        for job in (ids["cgj"], ids["cgj2"]):
+            await s.execute(
+                text(
+                    "INSERT INTO creative_generation_job (id, organization_id, brand_id, mode, "
+                    "task, status, prompt) VALUES (:i,:o,:b,'auto','image.generate','running','p')"
+                ),
+                {"i": job, "o": ids["org"], "b": ids["brand"]},
+            )
+        await s.commit()
+    yield ids
+    async with SessionLocal() as s:
+        await s.execute(text("DELETE FROM organizations WHERE id = :o"), {"o": ids["org"]})
+        await s.execute(text("DELETE FROM users WHERE id = :u"), {"u": ids["user"]})
+        await s.commit()
+
+
+def _row(ids, *, gen=False, cgj=None, user=True, kind="image_generation") -> dict:
+    return {
+        "org": ids["org"],
+        "brand": ids["brand"],
+        "gen": ids["gen"] if gen else None,
+        "cgj": cgj,
+        "user": ids["user"] if user else None,
+        "kind": kind,
+    }
+
+
+async def _reserve(params) -> uuid.UUID:
+    from aicmo.db.session import SessionLocal
+
+    async with SessionLocal() as s:
+        rid = (await s.execute(_RESERVE, params)).scalar_one()
+        await s.commit()
+    return rid
+
+
+async def _reserve_fails(params) -> str:
+    from aicmo.db.session import SessionLocal
+
+    async with SessionLocal() as s:
+        with pytest.raises(IntegrityError) as exc:
+            await s.execute(_RESERVE, params)
+        await s.rollback()
+    return str(exc.value.orig)
+
+
+@pytest.mark.asyncio
+async def test_0094_catalog_matches_the_design():
+    from aicmo.db.session import SessionLocal
+
+    async with SessionLocal() as s:
+        nullable = dict(
+            (
+                await s.execute(
+                    text(
+                        "SELECT column_name, is_nullable FROM information_schema.columns "
+                        "WHERE table_name = 'quota_reservation' AND column_name IN "
+                        "('generation_job_id', 'creative_generation_job_id', 'user_id')"
+                    )
+                )
+            ).all()
+        )
+        fks = {
+            r[0]: (r[1], r[2])
+            for r in (
+                await s.execute(
+                    text(
+                        "SELECT a.attname, c.confrelid::regclass::text, c.confdeltype "
+                        "FROM pg_constraint c JOIN pg_attribute a "
+                        "ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey) "
+                        "WHERE c.conrelid = 'quota_reservation'::regclass AND c.contype = 'f'"
+                    )
+                )
+            ).all()
+        }
+        defs = dict(
+            (
+                await s.execute(
+                    text(
+                        "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint "
+                        "WHERE conrelid IN ('quota_reservation'::regclass, 'usage_event'::regclass)"
+                    )
+                )
+            ).all()
+        )
+        index_def = await s.scalar(
+            text(
+                "SELECT indexdef FROM pg_indexes "
+                "WHERE indexname = 'ix_quota_reservation_user_kind_created'"
+            )
+        )
+    assert nullable == {
+        "generation_job_id": "YES",
+        "creative_generation_job_id": "YES",
+        "user_id": "YES",
+    }
+    assert fks["generation_job_id"] == ("generation_jobs", "c")  # unchanged: CASCADE
+    assert fks["creative_generation_job_id"] == ("creative_generation_job", "c")  # CASCADE
+    assert fks["user_id"] == ("users", "n")  # SET NULL
+    assert (
+        "num_nonnulls(generation_job_id, creative_generation_job_id) = 1"
+        in defs["ck_quota_reservation_one_job"]
+    )
+    assert defs["uq_quota_reservation_creative_job"] == "UNIQUE (creative_generation_job_id)"
+    assert defs["uq_quota_reservation_job"] == "UNIQUE (generation_job_id)"  # legacy kept
+    assert "'image_generation'" in defs["ck_usage_event_kind"]
+    assert "'video_generation'" in defs["ck_usage_event_kind"]  # existing kinds kept
+    assert index_def is not None and "(user_id, usage_kind, created_at)" in index_def
+    assert "WHERE (user_id IS NOT NULL)" in index_def
+
+
+@pytest.mark.asyncio
+async def test_0094_legacy_reservations_are_still_accepted(owners):
+    rid = await _reserve(_row(owners, gen=True, user=False, kind="generation"))
+    assert rid is not None
+
+
+@pytest.mark.asyncio
+async def test_0094_a_gateway_job_can_own_a_reservation(owners):
+    assert await _reserve(_row(owners, cgj=owners["cgj"])) is not None
+
+
+@pytest.mark.asyncio
+async def test_0094_both_job_references_are_rejected(owners):
+    err = await _reserve_fails(_row(owners, gen=True, cgj=owners["cgj"]))
+    assert "ck_quota_reservation_one_job" in err
+
+
+@pytest.mark.asyncio
+async def test_0094_a_reservation_without_any_job_is_rejected(owners):
+    err = await _reserve_fails(_row(owners))
+    assert "ck_quota_reservation_one_job" in err
+
+
+@pytest.mark.asyncio
+async def test_0094_one_reservation_per_gateway_job(owners):
+    await _reserve(_row(owners, cgj=owners["cgj"]))
+    err = await _reserve_fails(_row(owners, cgj=owners["cgj"]))
+    assert "uq_quota_reservation_creative_job" in err
+    # A different gateway job is independent.
+    assert await _reserve(_row(owners, cgj=owners["cgj2"])) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("column", ["user", "cgj"])
+async def test_0094_foreign_keys_reject_unknown_users_and_jobs(owners, column):
+    params = _row(owners, cgj=owners["cgj"])
+    params[column] = uuid.uuid4()
+    err = await _reserve_fails(params)
+    assert "foreign key" in err.lower()
+
+
+@pytest.mark.asyncio
+async def test_0094_deleting_a_gateway_job_removes_its_reservation(owners):
+    """CASCADE, like the legacy reference: a reservation never outlives (detaches
+    from) its job. The durable consumption record is usage_event."""
+    from aicmo.db.session import SessionLocal
+
+    rid = await _reserve(_row(owners, cgj=owners["cgj"]))
+    async with SessionLocal() as s:
+        await s.execute(
+            text("DELETE FROM creative_generation_job WHERE id = :j"), {"j": owners["cgj"]}
+        )
+        await s.commit()
+        left = await s.scalar(
+            text("SELECT count(*) FROM quota_reservation WHERE id = :r"), {"r": rid}
+        )
+    assert left == 0
+
+
+@pytest.mark.asyncio
+async def test_0094_deleting_a_user_keeps_the_reservation_unattributed(owners):
+    from aicmo.db.session import SessionLocal
+
+    rid = await _reserve(_row(owners, cgj=owners["cgj"]))
+    async with SessionLocal() as s:
+        # The org row references the user as owner; repoint it so the user can be deleted.
+        other = uuid.uuid4()
+        await s.execute(
+            text("INSERT INTO users (id, clerk_user_id, email) VALUES (:i,:c,:e)"),
+            {"i": other, "c": f"o{other.hex[:8]}", "e": f"o{other.hex[:8]}@t.local"},
+        )
+        await s.execute(
+            text("UPDATE organizations SET owner_user_id = :o WHERE id = :g"),
+            {"o": other, "g": owners["org"]},
+        )
+        await s.execute(
+            text("UPDATE brands SET created_by_user_id = :o WHERE id = :b"),
+            {"o": other, "b": owners["brand"]},
+        )
+        await s.execute(
+            text("UPDATE generation_jobs SET created_by_user_id = :o WHERE id = :j"),
+            {"o": other, "j": owners["gen"]},
+        )
+        await s.execute(text("DELETE FROM users WHERE id = :u"), {"u": owners["user"]})
+        await s.commit()
+        user_id = await s.scalar(
+            text("SELECT user_id FROM quota_reservation WHERE id = :r"), {"r": rid}
+        )
+        still_there = await s.scalar(
+            text("SELECT count(*) FROM quota_reservation WHERE id = :r"), {"r": rid}
+        )
+    owners["user"] = other  # the fixture's cleanup deletes the replacement owner
+    assert still_there == 1 and user_id is None
+
+
+@pytest.mark.asyncio
+async def test_0094_usage_event_accepts_image_generation_only_as_a_new_kind(owners):
+    from aicmo.db.session import SessionLocal
+
+    insert = text("INSERT INTO usage_event (organization_id, kind) VALUES (:o, :k)")
+    async with SessionLocal() as s:
+        await s.execute(insert, {"o": owners["org"], "k": "image_generation"})
+        await s.commit()
+    async with SessionLocal() as s:
+        with pytest.raises(IntegrityError) as exc:
+            await s.execute(insert, {"o": owners["org"], "k": "not_a_kind"})
+        await s.rollback()
+    assert "ck_usage_event_kind" in str(exc.value.orig)
+
+
+@pytest.mark.asyncio
+async def test_0094_orm_models_a_gateway_reservation(owners):
+    from datetime import UTC, datetime
+
+    from aicmo.db.session import SessionLocal
+    from aicmo.modules.billing.models import QuotaReservation
+
+    async with SessionLocal() as s:
+        row = QuotaReservation(
+            id=uuid.uuid4(),
+            organization_id=owners["org"],
+            brand_id=owners["brand"],
+            creative_generation_job_id=owners["cgj"],
+            user_id=owners["user"],
+            usage_kind="image_generation",
+            period_start=datetime.now(UTC),
+        )
+        s.add(row)
+        await s.commit()
+        loaded = await s.get(QuotaReservation, row.id)
+    assert loaded is not None and loaded.generation_job_id is None
+    assert loaded.creative_generation_job_id == owners["cgj"] and loaded.state == "active"

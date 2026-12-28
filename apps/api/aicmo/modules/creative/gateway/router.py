@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import uuid
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -13,6 +15,7 @@ import structlog
 
 from aicmo.config import get_settings
 from aicmo.db.session import get_db
+from aicmo.modules.billing import reservation as billing_reservation
 from aicmo.modules.creative.gateway import idempotency as idem
 from aicmo.modules.creative.gateway import service
 from aicmo.modules.creative.gateway import user_rate_limit
@@ -175,9 +178,16 @@ _POLL_HEADERS = {
         },
         429: {
             "description": "Rate limited (`{detail, scope}`): `gen` = per-IP generation "
-            "limit, `gen_user` = per-user limit on NEW generations. Retry after "
-            "`Retry-After` seconds. No job was created.",
+            "limit, `gen_user` = per-user limit on NEW generations, `image_daily` = the "
+            "daily image-generation limit (`code: daily_image_limit_reached`, with `limit` "
+            "and `resets_at`, UTC midnight). Retry after `Retry-After` seconds. No job "
+            "was created.",
             "headers": {"Retry-After": {"schema": {"type": "string"}}},
+        },
+        402: {
+            "description": "`{detail, code: org_budget_unverifiable}`: an organization "
+            "spending limit is configured but image costs can't be verified yet. No job "
+            "was created.",
         },
         503: {
             "description": "The rate limiter (or the database) is unavailable. No job was "
@@ -230,6 +240,32 @@ async def create_generation(
             idempotency_key=idempotency_key,
             admission=admit_new_generation,
         )
+    except billing_reservation.DailyImageLimitError as exc:
+        # CS-4.3.3 — no job and no provider call. Only the caller's own limit and
+        # reset time are disclosed (no counts, no other tenants' usage).
+        retry_after = max(1, math.ceil((exc.resets_at - datetime.now(UTC)).total_seconds()))
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={
+                "detail": str(exc),
+                "scope": "image_daily",
+                "code": "daily_image_limit_reached",
+                "limit": exc.limit,
+                "resets_at": exc.resets_at.isoformat(),
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
+    except billing_reservation.OrgBudgetUnverifiableError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            content={"detail": str(exc), "code": "org_budget_unverifiable"},
+        )
+    except billing_reservation.ReservationUnavailableError:
+        # Fail closed: the reservation could not be evaluated or recorded.
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Image generation is temporarily unavailable. Please try again shortly.",
+        ) from None
     except user_rate_limit.UserRateLimitedError as exc:
         # Same contract as the per-IP middleware's 429.
         return JSONResponse(

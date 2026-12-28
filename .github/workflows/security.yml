@@ -223,6 +223,7 @@ jobs:
           tests/creative/test_gateway_idempotency_service.py
           tests/creative/test_gateway_idempotency_index_pg.py
           tests/creative/test_gateway_api_contract.py
+          tests/creative/test_gateway_reservation_lifecycle_pg.py
           -v --junitxml=backend-junit.xml
       - name: Assert the strategist async test executed (fail if skipped)
         # A skipped async integration test must NOT count as success: without
@@ -265,6 +266,7 @@ jobs:
               "tests.creative.test_gateway_idempotency_service",
               "tests.creative.test_gateway_api_contract",
               "tests.creative.test_gateway_cs41a",
+              "tests.creative.test_gateway_reservation_lifecycle_pg",
           )
           try:
               root = ET.parse("backend-junit.xml").getroot()

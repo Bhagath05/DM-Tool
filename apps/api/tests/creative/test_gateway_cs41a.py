@@ -208,6 +208,10 @@ def _wire(
     monkeypatch.setattr(service, "get_storage_backend", lambda: storage)
     monkeypatch.setattr(service, "record_cost", rec.cost)
     monkeypatch.setattr(service, "record_ai_generation", rec.audit)
+    # CS-4.3.3 — the fake session runs no SQL; record reservation calls instead.
+    from tests.creative import reservation_fakes
+
+    calls["reservations"] = reservation_fakes.install(monkeypatch, service)
     return calls, rec
 
 

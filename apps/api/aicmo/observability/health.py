@@ -203,6 +203,18 @@ async def monitor_system_cron(ctx: dict) -> dict:
     except Exception as e:  # reconciliation sweep never fails the health report
         log.warning("billing.quota_reconcile_failed", error=str(e)[:200])
 
+    # CS-4.3.3 — backstop for Creative Gateway reservations (runs after the gateway
+    # recovery sweep above has moved stale rows to a definitive phase). Never calls
+    # a provider; never releases a retained reservation. Best-effort.
+    try:
+        from aicmo.db.session import SessionLocal
+        from aicmo.modules.billing.reservation import reconcile_creative_reservations
+
+        async with SessionLocal() as _s:
+            report["creative_reservations_reconciled"] = await reconcile_creative_reservations(_s)
+    except Exception as e:  # never fails the health report
+        log.warning("billing.creative_reconcile_failed", error_type=type(e).__name__)
+
     return report
 
 

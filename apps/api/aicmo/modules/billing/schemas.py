@@ -42,6 +42,10 @@ UsageKind = Literal[
     "generation",  # content / ad / visual / bundle generation
     "campaign",    # campaign plan generation
     "lead",        # lead captured / processed
+    # CS-4.3.2 (migration 0094) — Creative Gateway paid image generation. No plan
+    # quotas are seeded (plan level unlimited until set in plan_quota); bounded by
+    # the per-user daily cap from CS-4.3.3.
+    "image_generation",
 ]
 
 # The three kinds that carry plan quotas (the DB-configurable limits).

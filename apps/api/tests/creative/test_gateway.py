@@ -131,6 +131,9 @@ async def test_job_is_tenant_scoped_and_records_cost(monkeypatch):
     get_settings.cache_clear()
 
     from aicmo.modules.creative.gateway import service
+    from tests.creative import reservation_fakes
+
+    reservation_fakes.install(monkeypatch, service)  # fake session: no SQL
 
     async def fake_generate(model, *, prompt, aspect_ratio, resolution):
         assert model.model_id == "gpt-image-2.6-sunburst"
@@ -332,6 +335,9 @@ async def test_compare_records_each_model_success_and_failure(monkeypatch):
     monkeypatch.setattr(registry, "catalog", _controlled_models)
     # Per-model isolation once the CS-4.3.1 model limit (default 1) is raised.
     monkeypatch.setattr(selection, "MAX_MODELS_PER_REQUEST", 2)
+    from tests.creative import reservation_fakes
+
+    reservation_fakes.install(monkeypatch, service)  # fake session: no SQL
     stored: list[str] = []
     audits: list[dict] = []
     costs: list[dict] = []

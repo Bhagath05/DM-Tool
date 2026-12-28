@@ -58,6 +58,7 @@ from aicmo.modules.ai_audit.service import (
     STATUS_SUCCESS,
     record_ai_generation,
 )
+from aicmo.modules.billing import reservation as billing_reservation
 from aicmo.modules.creative.cost import record_cost
 from aicmo.modules.creative.gateway import idempotency as idem
 from aicmo.modules.creative.gateway.executor import (
@@ -382,6 +383,67 @@ async def _safe_rollback(session: AsyncSession) -> None:
         log.warning("gateway.rollback_failed")
 
 
+# CS-4.3.3 — what each row phase means for the job's financial reservation. The
+# single source of truth for both the inline lifecycle and the reconciliation
+# sweep. ``result_unusable`` counts as consumed: the provider processed the
+# request (approved policy). ``provider_failed`` covers only outcomes where no
+# generation happened (never sent, explicit refusal/rejection, no executor).
+PHASES_CONSUMED = frozenset(
+    {PHASE_STORAGE_PENDING, PHASE_STORED, PHASE_RESULT_LOST, PHASE_RESULT_UNUSABLE}
+)
+
+
+def reservation_target(results: list[Any] | None) -> tuple[str | None, str | None]:
+    """``(target, reason)`` for the job's reservation given its row phases, or
+    ``(None, None)`` while any operation is still in flight / evidence is missing."""
+    rows = [r for r in (results or []) if isinstance(r, dict)]
+    if not rows:
+        return None, None
+    phases = [phase_of(r) for r in rows]
+    if any(p in PHASES_CONSUMED for p in phases):
+        return billing_reservation.CREATIVE_SETTLE, "provider_returned_result"
+    if any(p == PHASE_PROVIDER_UNKNOWN for p in phases):
+        return billing_reservation.CREATIVE_RETAIN, "provider_outcome_uncertain"
+    if all(p == PHASE_PROVIDER_FAILED for p in phases):
+        codes = {str(r.get("error_code") or "provider_failed") for r in rows}
+        return billing_reservation.CREATIVE_RELEASE, f"no_generation:{','.join(sorted(codes))}"
+    return None, None
+
+
+async def _sync_reservation(session: AsyncSession, job: CreativeGenerationJob) -> None:
+    """Apply the reservation transition implied by ``job``'s rows, inside the
+    caller's transaction (which holds the job row lock), so the reservation and
+    the row phase commit together. A no-op for jobs without a reservation."""
+    target, reason = reservation_target(job.results)
+    await billing_reservation.apply_creative_reservation(
+        session, creative_generation_job_id=job.id, target=target, reason=reason
+    )
+
+
+async def _reserve_or_rollback(
+    session: AsyncSession,
+    *,
+    tenant: TenantContext,
+    job_id: uuid.UUID,
+    quantity: int,
+    period: billing_reservation.CreativePeriod,
+) -> None:
+    """Reserve for a NEW job inside its still-open claim transaction; on ANY
+    failure roll the uncommitted job insert back and re-raise (no paid job without
+    a reservation)."""
+    try:
+        await billing_reservation.reserve_creative_job(
+            session,
+            tenant=tenant,
+            creative_generation_job_id=job_id,
+            quantity=quantity,
+            period=period,
+        )
+    except BaseException:
+        await _safe_rollback(session)
+        raise
+
+
 async def _admit_or_rollback(session: AsyncSession, admission: Admission | None) -> None:
     """Run the admission check inside the still-open claim transaction; on ANY
     failure roll the uncommitted job insert back and re-raise (no partial job)."""
@@ -432,6 +494,8 @@ async def run_generation(
         aspect_ratio=aspect_ratio,
         resolution=resolution,
     )
+    # CS-4.3.3 — resolved in its own session, before the claim transaction.
+    period = await billing_reservation.resolve_creative_period(tenant.organization_id)
     job_id = uuid.uuid4()
     job = CreativeGenerationJob(
         id=job_id,
@@ -449,6 +513,10 @@ async def run_generation(
     )
     session.add(job)
     await session.flush()
+    # CS-4.3.3 — the job and its reservation commit together, or not at all.
+    await _reserve_or_rollback(
+        session, tenant=tenant, job_id=job_id, quantity=len(plan.models), period=period
+    )
     await _admit_or_rollback(session, admission)
     # T0 — every operation is durable as `prepared` before any provider call.
     await session.commit()
@@ -595,6 +663,8 @@ async def submit_generation(
         aspect_ratio=aspect_ratio,
         resolution=resolution,
     )
+    # CS-4.3.3 — resolved in its own session, before the claim transaction.
+    period = await billing_reservation.resolve_creative_period(tenant.organization_id)
     for _ in range(_CLAIM_ATTEMPTS):
         job_id = uuid.uuid4()
         params = _job_params(plan, aspect_ratio=aspect_ratio, resolution=resolution)
@@ -612,9 +682,13 @@ async def submit_generation(
             fingerprint=fingerprint,
         )
         if created:
-            # Only the request that actually created the job is admitted; a
-            # rejection here leaves no job, so a same-key loser blocked on the
-            # unique index proceeds (and is admitted or rejected the same way).
+            # Only the request that actually created the job reserves and is
+            # admitted (replays and same-key race losers never do). A rejection
+            # rolls the job back, so a same-key loser blocked on the unique index
+            # proceeds and is reserved/admitted or rejected the same way.
+            await _reserve_or_rollback(
+                session, tenant=tenant, job_id=job_id, quantity=len(plan.models), period=period
+            )
             await _admit_or_rollback(session, admission)
         # T0 — committed before any provider call (owner) or before reading the
         # winner (loser). A loser's INSERT waited for the winner to commit or abort.
@@ -752,6 +826,7 @@ async def _run_operation(
             error_code="no_executor",
             accounting=ACCT_NOT_APPLICABLE,
         )
+        await _sync_reservation(session, job)  # never reached a provider → release
         await session.commit()
         return
     op_id = str(row["op_id"])
@@ -829,6 +904,8 @@ async def _record_failure(
         usage_tokens=exc.usage_tokens,
         accounting=ACCT_NOT_APPLICABLE,
     )
+    # failed → release (no generation) · unknown → retain · unusable → consume
+    await _sync_reservation(session, job)
     await session.commit()
 
 
@@ -882,6 +959,9 @@ async def _record_success(
         )
         if durable:
             _put_capture(job, model_id, data, output.mime, digest)
+        # The provider returned an image: consume the reservation in the SAME
+        # commit as the durable capture — a later storage failure never frees it.
+        await _sync_reservation(session, job)
         await session.commit()
     except Exception as exc:
         # The provider succeeded but nothing could be recorded (database
@@ -955,6 +1035,7 @@ async def _store(
             storage_next_retry_at=None,
         )
         _drop_capture(job, model_id)
+        await _sync_reservation(session, job)
         await session.commit()
         log.info("gateway.storage.stored", job_id=str(ref.id), model=model_id, attempts=total)
         return True
@@ -968,6 +1049,7 @@ async def _store(
             storage_attempts=total,
             last_storage_error=error_type,
         )
+        await _sync_reservation(session, job)
         await session.commit()
         log.error(
             "gateway.storage.result_lost",
@@ -1190,6 +1272,8 @@ async def _recover(
                 error_type="abandoned",
             )
             report["abandoned"] += 1
+    # abandoned in flight → retain · abandoned before the call → release
+    await _sync_reservation(session, job)
     await session.commit()
 
     def _eligible(row: dict[str, Any], exhausted_flag: str, due_field: str) -> bool:
