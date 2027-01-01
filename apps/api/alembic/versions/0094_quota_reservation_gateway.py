@@ -124,10 +124,12 @@ def downgrade() -> None:
     op.execute("LOCK TABLE usage_event IN SHARE MODE")
     blockers = {
         "gateway reservations": bind.execute(
-            sa.text(f"SELECT count(*) FROM {_TABLE} WHERE creative_generation_job_id IS NOT NULL")
+            sa.text(
+                "SELECT count(*) FROM quota_reservation WHERE creative_generation_job_id IS NOT NULL"
+            )
         ).scalar_one(),
         "user-attributed reservations": bind.execute(
-            sa.text(f"SELECT count(*) FROM {_TABLE} WHERE user_id IS NOT NULL")
+            sa.text("SELECT count(*) FROM quota_reservation WHERE user_id IS NOT NULL")
         ).scalar_one(),
         f"{_IMAGE_KIND} usage events": bind.execute(
             sa.text("SELECT count(*) FROM usage_event WHERE kind = :k"), {"k": _IMAGE_KIND}
