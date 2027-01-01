@@ -469,13 +469,16 @@ async def test_the_ip_limit_is_shared_across_api_processes(http_env):
     )
     for _attempt in range(3):  # retry only if a minute boundary fell inside the test
         minute = datetime.now(UTC).replace(second=0, microsecond=0)
+        # An attempt that straddles a minute boundary lands in a fresh window and may
+        # legitimately reach the (fake) provider, so judge only the final attempt.
+        calls_before = http_env.calls["n"]
         subprocess.run([sys.executable, "-c", code], check=True, env=dict(os.environ), timeout=120)
         async with _client(ip) as c:
             r = await c.post(_URL, headers=_hdr(ws, extra={"Idempotency-Key": _key()}), json=_BODY)
         if datetime.now(UTC).replace(second=0, microsecond=0) == minute:
             break
     _assert_rate_limited(r, "gen")
-    assert http_env.calls["n"] == 0
+    assert http_env.calls["n"] == calls_before  # the limited request never reached the provider
 
 
 @pytest.mark.asyncio
