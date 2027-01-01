@@ -11,6 +11,17 @@ class SelectionError(ValueError):
     pass
 
 
+# CS-4.3.1 — every selected model is one PAID provider operation, so a single
+# request may start at most this many. 1 while only one image model is verified;
+# raise only together with spend controls that reserve per model (CS-4.3.3).
+# Read at call time (not copied), so the per-model behaviour stays testable.
+MAX_MODELS_PER_REQUEST = 1
+
+
+def _models_phrase(n: int) -> str:
+    return f"{n} model" if n == 1 else f"{n} models"
+
+
 @dataclass(frozen=True)
 class SelectionPlan:
     models: tuple[ModelCapability, ...]
@@ -96,6 +107,13 @@ def plan_selection(
                     "Only one verified model is configured, so comparison is limited "
                     f"to {only.display_name}. A second result was not generated."
                 ),
+            )
+        if len(chosen) > MAX_MODELS_PER_REQUEST:
+            # Reject explicitly — never silently drop models the user asked for.
+            raise SelectionError(
+                f"Compare would run {_models_phrase(len(chosen))}, but one generation can "
+                f"use at most {_models_phrase(MAX_MODELS_PER_REQUEST)} right now. Choose "
+                "Automatic, or Manual with a single model."
             )
         names = ", ".join(model.display_name for model in chosen)
         return SelectionPlan(

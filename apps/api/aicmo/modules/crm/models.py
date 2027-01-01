@@ -18,6 +18,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -210,6 +211,10 @@ class DealContact(Base, TenantMixin):
     """Many contacts per deal (and one contact across many deals)."""
 
     __tablename__ = "crm_deal_contacts"
+    # P0-4B — declare existing DB index (no schema change).
+    __table_args__ = (
+        Index("ix_crm_deal_contacts_contact_id", "contact_id"),
+    )
 
     deal_id: Mapped[uuid.UUID] = mapped_column(
         PgUUID(as_uuid=True), ForeignKey("crm_deals.id", ondelete="CASCADE"), primary_key=True

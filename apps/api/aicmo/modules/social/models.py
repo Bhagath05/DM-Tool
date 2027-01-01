@@ -7,11 +7,13 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
     UniqueConstraint,
+    desc,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -30,8 +32,14 @@ class SocialConnection(Base, TimestampMixin, TenantMixin):
     """
 
     __tablename__ = "social_connections"
+    # P0-4B — declare existing DB composite; drop redundant single-col brand_id index.
     __table_args__ = (
         UniqueConstraint("user_id", "platform", name="uq_social_connection_user_platform"),
+        Index("ix_social_connections_brand_id_created_at", "brand_id", desc("created_at")),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -67,6 +75,7 @@ class SocialAsset(Base, TimestampMixin, TenantMixin):
     """
 
     __tablename__ = "social_assets"
+    # P0-4B — declare existing DB composite; drop redundant single-col brand_id index.
     __table_args__ = (
         UniqueConstraint(
             "user_id",
@@ -74,6 +83,11 @@ class SocialAsset(Base, TimestampMixin, TenantMixin):
             "platform_post_id",
             name="uq_social_asset_post",
         ),
+        Index("ix_social_assets_brand_id_created_at", "brand_id", desc("created_at")),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -174,6 +188,14 @@ class AudiencePattern(Base, TimestampMixin, TenantMixin):
     """
 
     __tablename__ = "audience_patterns"
+    # P0-4B — declare existing DB composite; drop redundant single-col brand_id index.
+    __table_args__ = (
+        Index("ix_audience_patterns_brand_id_created_at", "brand_id", desc("created_at")),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[str] = mapped_column(String(255), index=True)
@@ -195,6 +217,14 @@ class WinningPattern(Base, TimestampMixin, TenantMixin):
     """
 
     __tablename__ = "winning_patterns"
+    # P0-4B — declare existing DB composite; drop redundant single-col brand_id index.
+    __table_args__ = (
+        Index("ix_winning_patterns_brand_id_created_at", "brand_id", desc("created_at")),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[str] = mapped_column(String(255), index=True)

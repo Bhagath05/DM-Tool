@@ -92,7 +92,7 @@ async def _purge_write_children(engine, orgs: list[uuid.UUID], extra_users: list
     """Remove rows my tests create that FK organizations/brands, before the 3f
     cleanup drops brands/orgs. Also removes any extra (viewer) users + members."""
     async with engine.begin() as conn:
-        for tbl in ("scheduled_posts", "content_assets", "advisor_recommendations", "marketing_strategies"):
+        for tbl in ("scheduled_posts", "content_assets", "advisor_recommendations", "generation_jobs", "marketing_strategies"):
             await conn.execute(text(f"DELETE FROM {tbl} WHERE organization_id = ANY(:o)"), {"o": orgs})
         if extra_users:
             await conn.execute(text("DELETE FROM member_roles WHERE member_id IN (SELECT id FROM organization_members WHERE user_id = ANY(:u))"), {"u": extra_users})
@@ -171,23 +171,44 @@ async def test_advisor_write_path_idor_real_pg():
 
 @pytest.mark.asyncio
 async def test_strategist_generate_tenant_isolation_real_pg(monkeypatch):
+    """Strategist WRITE-PATH tenant isolation on the P0-2E ASYNC contract.
+
+    Drives the real HTTP endpoint (httpx + ASGITransport) against real Postgres +
+    real Redis + a real in-process ARQ worker. The HTTP boundary enforces header
+    and RBAC isolation (steps 1-4, each rejected BEFORE any enqueue); the authorized
+    control (step 5) submits via HTTP (``202`` + a queued job bound to A), the real
+    worker processes the job end-to-end, the strategy completes for A's brand ONLY,
+    and B can neither retrieve A's job (404) nor gain a strategy. Only the single
+    strategy LLM call is stubbed — the service, submit/one-active policy, executor,
+    runner, context recompute and record reconciliation all run for real.
+    """
     from tests._dbtest import async_dsn, pg_reachable
+    from tests.generation.test_content_async_pg import (
+        _redis_reachable,
+        _redis_url,
+        _run_burst,
+    )
 
-    if not pg_reachable():
-        pytest.skip("Postgres not reachable")
+    # This is a full-stack integration test (the worker must actually process the
+    # job per the async contract); skip cleanly when either backend is absent.
+    if not (pg_reachable() and _redis_reachable()):
+        pytest.skip("needs real Postgres + Redis (TEST_DATABASE_URL / TEST_REDIS_URL)")
+
     import aicmo.main  # noqa: F401
+    from arq import create_pool
 
-    # Mock the background LLM task so no real model call is made by the control case.
-    ran: dict = {"calls": 0}
+    from aicmo.main import app
+    from aicmo.queue.worker import _redis_settings_from_url
+    from tests.generation.test_strategist_async_pg import _stub_strategy_llm
 
-    async def _noop_run_strategy(*a, **k):
-        ran["calls"] += 1
-
-    monkeypatch.setattr("aicmo.modules.strategist.service.run_strategy", _noop_run_strategy)
+    # Stub ONLY the single strategy LLM call. The in-process burst worker runs in
+    # THIS process, so the patch applies to the worker's executor call too.
+    llm = _stub_strategy_llm(monkeypatch)
 
     eng = create_async_engine(async_dsn())
     tenants: list[_Tenant] = []
     viewer_id: uuid.UUID | None = None
+    arq_pool = None
     try:
         async with AsyncSession(eng, expire_on_commit=False) as s:
             a = await _seed_tenant(s, "sa", price=10.0)
@@ -198,7 +219,7 @@ async def test_strategist_generate_tenant_isolation_real_pg(monkeypatch):
         tenants = [a, b]
 
         async with _client() as c:
-            # 1. Cross-tenant: A authenticated, B's brand header → 403; no record for B.
+            # 1. Cross-tenant: A authenticated, B's brand header → 403 (before enqueue).
             _override_as(a)
             r = await c.post("/api/v1/strategist/generate", headers=_hdr(a.org_id, b.brand_id), json={})
             assert r.status_code == 403, r.text
@@ -219,16 +240,54 @@ async def test_strategist_generate_tenant_isolation_real_pg(monkeypatch):
             r = await c.post("/api/v1/strategist/generate", headers=_hdr(a.org_id, a.brand_id), json={})
             assert r.status_code == 403, r.text
 
-            # 5. Valid control (owner A): 201 and a pending record is created ONLY for A.
+            # 5. Valid control (owner A) — the P0-2E ASYNC contract. ASGITransport does
+            #    NOT run the app lifespan that sets app.state.arq_pool, so inject a real
+            #    pool (same Redis the burst worker consumes) for the handoff.
+            arq_pool = await create_pool(_redis_settings_from_url(_redis_url()))
+            await arq_pool.flushdb()
+            app.state.arq_pool = arq_pool
+
             _override_as(a)
             r = await c.post("/api/v1/strategist/generate", headers=_hdr(a.org_id, a.brand_id), json={})
-            assert r.status_code == 201, r.text
+            assert r.status_code == 202, r.text                 # async submission accepted
+            body = r.json()
+            job_id = uuid.UUID(body["id"])
+            assert body["kind"] == "strategy" and body["status"] == "queued", body
 
-        # No strategy record leaked to B; exactly one created for A; LLM task mocked.
+            # 5a. The job + its pending strategy record are bound to A, nothing to B.
+            assert await _count(eng, "SELECT count(*) FROM generation_jobs WHERE id=:j AND brand_id=:b", j=job_id, b=a.brand_id) == 1
+            assert await _count(eng, "SELECT count(*) FROM generation_jobs WHERE organization_id=:o", o=b.org_id) == 0
+            assert await _count(eng, "SELECT count(*) FROM marketing_strategies WHERE brand_id=:b AND status='pending'", b=a.brand_id) == 1
+
+            # 5b. The REAL Postgres + Redis stack processes the queued job.
+            await _run_burst()
+
+            # 6. Cross-tenant job read: B cannot retrieve A's job → 404 (no disclosure).
+            _override_as(b)
+            r = await c.get(f"/api/v1/jobs/{job_id}", headers=_hdr(b.org_id, b.brand_id))
+            assert r.status_code == 404, r.text
+
+            # 7. A reads its OWN job → 200, completed.
+            _override_as(a)
+            r = await c.get(f"/api/v1/jobs/{job_id}", headers=_hdr(a.org_id, a.brand_id))
+            assert r.status_code == 200, r.text
+            assert r.json()["status"] == "completed", r.text
+
+        # Post-conditions: the strategy completed for A's brand ONLY; B gained nothing;
+        # the LLM ran exactly once; and no orphaned pending record or non-terminal job
+        # was left behind for either tenant.
+        assert llm["n"] == 1
+        assert await _count(eng, "SELECT count(*) FROM generation_jobs WHERE id=:j AND brand_id=:b AND status='completed'", j=job_id, b=a.brand_id) == 1
+        assert await _count(eng, "SELECT count(*) FROM marketing_strategies WHERE brand_id=:b AND status='completed'", b=a.brand_id) == 1
         assert await _count(eng, "SELECT count(*) FROM marketing_strategies WHERE brand_id=:b", b=b.brand_id) == 0
-        assert await _count(eng, "SELECT count(*) FROM marketing_strategies WHERE brand_id=:b", b=a.brand_id) == 1
+        assert await _count(eng, "SELECT count(*) FROM marketing_strategies WHERE organization_id = ANY(:o) AND status='pending'", o=[a.org_id, b.org_id]) == 0
+        assert await _count(eng, "SELECT count(*) FROM generation_jobs WHERE organization_id = ANY(:o) AND status IN ('queued','running')", o=[a.org_id, b.org_id]) == 0
     finally:
         _clear_override()
+        app.state.arq_pool = None
+        if arq_pool is not None:
+            await arq_pool.flushdb()
+            await arq_pool.close()
         if tenants:
             await _purge_write_children(eng, [t.org_id for t in tenants], extra_users=[viewer_id] if viewer_id else None)
             await _cleanup(eng, tenants)

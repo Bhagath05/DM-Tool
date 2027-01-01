@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import Boolean, ForeignKey, Integer, String
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, desc, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -19,6 +19,26 @@ class CampaignPlan(Base, TimestampMixin, TenantMixin):
     """
 
     __tablename__ = "campaign_plans"
+    # P0-4B — declare existing DB composite/partial indexes; drop redundant
+    # single-col brand_id index (composites lead with brand_id).
+    __table_args__ = (
+        Index("ix_campaign_plans_brand_created", "brand_id", desc("created_at")),
+        Index("ix_campaign_plans_brand_id_created_at", "brand_id", desc("created_at")),
+        Index(
+            "ix_campaign_plans_brand_saved",
+            "brand_id",
+            desc("created_at"),
+            postgresql_where=text("is_saved"),
+        ),
+        Index("ix_campaign_plans_brand_type", "brand_id", "campaign_type"),
+        Index("ix_campaign_plans_objective_id", "objective_id"),
+        Index("ix_campaign_plans_trend_report_id", "trend_report_id"),
+        Index("ix_campaign_plans_user_created", "user_id", desc("created_at")),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -40,6 +60,18 @@ class CampaignPlan(Base, TimestampMixin, TenantMixin):
         ForeignKey("landing_pages.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
+    )
+    # P0-4B — pre-existing DB column + FK (links a plan to a Growth Objective,
+    # the Creative Studio outcome layer). Declared here so ORM metadata matches
+    # the DB; nullable, no data change.
+    objective_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            "growth_objective.id",
+            name="campaign_plans_objective_id_fkey",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
     )
 
     campaign_type: Mapped[str] = mapped_column(String(32))

@@ -177,7 +177,10 @@ export function Studio() {
         landing_page_id: form.landing_page_id ?? undefined,
       };
       try {
-        const out = await api.campaigns.generate(payload);
+        // P0-2D — campaign generation runs on the worker: submit → poll → fetch
+        // the completed plan (with its per-day share URLs). The `generating`
+        // spinner covers the async duration.
+        const out = await api.campaigns.generateAndAwait(payload);
         setResult(out);
         loadRecent();
       } catch (e) {

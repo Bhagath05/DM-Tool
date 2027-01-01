@@ -85,6 +85,19 @@ const API_URL = (
   process.env.NEXT_PUBLIC_API_URL?.trim() || "http://localhost:8000"
 ).replace(/\/$/, "");
 
+/**
+ * Resolve a server-issued media path (e.g. a relative signed URL like
+ * `/api/v1/media/creative?...`) to an absolute URL on the API origin, so it
+ * loads in an <img> / link even when the web app and API are on different
+ * origins (dev: web :3001, API :8000). Absolute URLs (e.g. S3 presigned) and
+ * empty values pass through unchanged.
+ */
+export function mediaUrl(path: string | null | undefined): string | null {
+  if (!path) return null;
+  if (/^https?:\/\//i.test(path)) return path;
+  return `${API_URL}${path.startsWith("/") ? "" : "/"}${path}`;
+}
+
 export interface HealthResponse {
   status: string;
   env: string;
@@ -124,16 +137,30 @@ function formatDetail(detail: unknown): string {
   return String(detail ?? "Request failed");
 }
 
-async function request<T>(
+type RequestOptions = RequestInit & {
+  token?: string;
+  /** Override the cached active org for this one call. */
+  organizationId?: string | null;
+  /** Override the cached active brand for this one call. */
+  brandId?: string | null;
+};
+
+/** A successful response plus the HTTP metadata some flows need (CS-4.1b.4:
+ *  202 vs 200/201 and the `Location` / `Retry-After` polling headers). */
+interface ApiResponse<T> {
+  data: T;
+  status: number;
+  headers: Headers;
+}
+
+async function request<T>(path: string, init?: RequestOptions): Promise<T> {
+  return (await requestWithResponse<T>(path, init)).data;
+}
+
+async function requestWithResponse<T>(
   path: string,
-  init?: RequestInit & {
-    token?: string;
-    /** Override the cached active org for this one call. */
-    organizationId?: string | null;
-    /** Override the cached active brand for this one call. */
-    brandId?: string | null;
-  },
-): Promise<T> {
+  init?: RequestOptions,
+): Promise<ApiResponse<T>> {
   const headers = new Headers(init?.headers);
   headers.set("Content-Type", "application/json");
 
@@ -203,7 +230,7 @@ async function request<T>(
     throw err;
   }
 
-  return body as T;
+  return { data: body as T, status: res.status, headers: res.headers };
 }
 
 export interface GrowthMilestone {
@@ -925,6 +952,121 @@ export interface ContentSearchResult {
   total: number;
   limit: number;
   offset: number;
+}
+
+/** P0-2A — asynchronous generation job. POST /content/generate returns one of
+ *  these (202); the client polls GET /api/v1/jobs/{id} until it is terminal. */
+export type GenerationJobStatus = "queued" | "running" | "completed" | "failed";
+
+/** Best-effort companion image-render outcome for an ad job (P0-2B). */
+export type ImageRenderState =
+  | "rendered"
+  | "not_rendered"
+  | "quota_exhausted"
+  | "provider_failed";
+
+export interface ImageRenderStatus {
+  state: ImageRenderState;
+  detail?: string;
+}
+
+/** P0-5C.3 — an evidence reference behind a recommendation (authoritative). */
+export interface DataSourceRef {
+  key: string;
+  label: string;
+  value: string;
+}
+
+/** P0-5C.3 — typed reference to the produced asset the recommendation is about. */
+export interface CreativeResultRef {
+  kind: string;
+  id: string;
+}
+
+export interface CreativeVariantView {
+  result_ref: CreativeResultRef;
+  variant_key: string;
+}
+
+/** P0-5E.4A — one server-enumerated, selectable variant for the comparison UI.
+ *  The ENTIRE set is derived server-side from the asset's own output (the same
+ *  allowlist selection validates against). The frontend never constructs keys,
+ *  never infers variants, and never fabricates previews — `variant_key` is the
+ *  exact key the selection endpoint accepts; `label` is deterministic server
+ *  metadata; `preview` is safe user-facing copy or null when none is available. */
+export interface SelectableVariantView {
+  variant_key: string;
+  label: string;
+  preview: string | null;
+}
+
+/** P0-5C.3 — the persisted creative recommendation contract (read-only).
+ *  Deferred fields are null/empty from the API — never fabricated. */
+export interface CreativeRecommendationView {
+  id: string;
+  generation_job_id: string;
+  result_ref: CreativeResultRef;
+  advisor_recommendation_id: string;
+  verdict: "OK";
+  recommendation: string | null;
+  reason: string | null;
+  next_action: null;
+  confidence: number | null;
+  evidence: DataSourceRef[];
+  confidence_reason: string | null;
+  evidence_source: string | null;
+  assumptions: string[];
+  limitations: string[];
+  expected_result: string | null;
+  business_impact_category: string | null;
+  impact_metric: string | null;
+  impact_horizon: string | null;
+  impact_basis: string | null;
+  recommended_variant: CreativeVariantView | null;
+  selected_variant: CreativeVariantView | null;
+  alternatives: CreativeVariantView[];
+  /** P0-5E.4A — the FULL server-enumerated selectable set (authoritative asset
+   *  output). Optional for backward-compat with pre-4A snapshots; the frontend
+   *  treats a missing/empty value as "no selectable variants". */
+  selectable_variants?: SelectableVariantView[];
+  human_approval_required: boolean;
+  approval_status: "not_required" | "pending" | "approved" | "rejected";
+  approval_reference: string | null;
+  status: string;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type RecommendationReadState =
+  | "available"
+  | "generation_pending"
+  | "generation_failed"
+  | "not_generated";
+
+/** P0-5C.3 — the availability envelope from GET /jobs/{id}/recommendation. */
+export interface CreativeRecommendationReadResponse {
+  available: boolean;
+  state: RecommendationReadState;
+  recommendation: CreativeRecommendationView | null;
+}
+
+export interface GenerationJob {
+  id: string;
+  kind: string;
+  status: GenerationJobStatus;
+  result_content_id: string | null;
+  error_category: string | null;
+  error_message: string | null;
+  /** Small non-sensitive result summary — e.g. { image_render: {...} } for ads. */
+  result_summary: { image_render?: ImageRenderStatus } | null;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  /** P0-5C.3 — optional embedded recommendation snapshot (convenience only;
+   *  the dedicated GET /jobs/{id}/recommendation is authoritative). */
+  recommendation?: CreativeRecommendationView | null;
 }
 
 export interface ContentSearchParams {
@@ -3014,6 +3156,77 @@ export interface ApprovalListResponse {
   items: ApprovalView[];
 }
 
+// --- Notification settings (P0-6A / P0-6A.1) -------------------------------
+export type NotificationChannel = "email" | "slack" | "sms";
+export type NotificationCategory =
+  | "weekly_digest"
+  | "winner_alert"
+  | "campaign_alert"
+  | "billing_alert"
+  | "security_alert"
+  | "system_alert";
+export type NotificationChannelDeliveryStatus = "placeholder" | "available";
+export type NotificationPreferenceSource = "user" | "admin" | "system";
+
+export interface NotificationChannelDescriptor {
+  id: NotificationChannel;
+  display_name: string;
+  description: string;
+  delivery_status: NotificationChannelDeliveryStatus;
+  pending_reason: string | null;
+}
+export interface NotificationCategoryDescriptor {
+  id: NotificationCategory;
+  display_name: string;
+  description: string;
+  default_channels: NotificationChannel[];
+  locked_channels: NotificationChannel[];
+}
+export interface NotificationCatalog {
+  categories: NotificationCategoryDescriptor[];
+  channels: NotificationChannelDescriptor[];
+}
+export interface PreferenceCell {
+  category: NotificationCategory;
+  channel: NotificationChannel;
+  enabled: boolean;
+  source: NotificationPreferenceSource;
+  locked: boolean;
+  updated_at: string | null;
+}
+export interface PreferenceMatrix {
+  cells: PreferenceCell[];
+}
+/** Only `enabled` is client-settable; source/locked are server-controlled. */
+export interface NotificationPreferenceUpdate {
+  category: NotificationCategory;
+  channel: NotificationChannel;
+  enabled: boolean;
+}
+export type NotificationDeliveryStatus =
+  | "queued"
+  | "sent"
+  | "failed"
+  | "suppressed"
+  | "skipped";
+export interface NotificationDeliveryView {
+  id: string;
+  category: string;
+  channel: string;
+  status: NotificationDeliveryStatus;
+  recipient: string | null;
+  subject: string | null;
+  attempts: number;
+  created_at: string;
+  sent_at: string | null;
+}
+export interface NotificationDeliveryList {
+  items: NotificationDeliveryView[];
+}
+export interface WeeklyBriefState {
+  paused: boolean;
+}
+
 // --- Marketing Brain agent (Phase 2–4B conversational runtime) -------------
 export type AgentEvidenceStatus = "ok" | "INSUFFICIENT_EVIDENCE";
 
@@ -3185,6 +3398,31 @@ export interface AgentMessage {
 
 export const api = {
   health: () => request<HealthResponse>("/health"),
+  /** P0-5C.3 — generation jobs. */
+  jobs: {
+    /** Authoritative, READ-ONLY recommendation read for a generation job.
+     *  Returns an availability envelope (never triggers a build/provider). */
+    getRecommendation: (jobId: string) =>
+      request<CreativeRecommendationReadResponse>(
+        `/api/v1/jobs/${jobId}/recommendation`,
+      ),
+    /** P0-5E.2 — select a server-enumerated variant for this job's recommendation.
+     *  The server validates `variantKey` against its own asset-derived allowlist;
+     *  actor/ownership/timestamp are server-derived. Returns the authoritative view. */
+    selectVariant: (jobId: string, variantKey: string) =>
+      request<CreativeRecommendationView>(
+        `/api/v1/jobs/${jobId}/recommendation/selection`,
+        { method: "PUT", body: JSON.stringify({ variant_key: variantKey }) },
+      ),
+    /** P0-5E.3 — request human approval for the PERSISTED selected variant. The
+     *  client sends NO action fields: the backend derives the variant + exact-action
+     *  fingerprint from authoritative records. Returns the created/active approval. */
+    requestApproval: (jobId: string) =>
+      request<ApprovalView>(
+        `/api/v1/jobs/${jobId}/recommendation/approval-request`,
+        { method: "POST", body: JSON.stringify({}) },
+      ),
+  },
   /**
    * First-party authentication. The session is an HttpOnly cookie set by the
    * backend on signin; the browser sends it automatically (credentials:
@@ -3432,11 +3670,56 @@ export const api = {
       }),
   },
   campaigns: {
-    generate: (payload: GenerateCampaignPayload) =>
-      request<CampaignPlan>("/api/v1/campaigns/generate", {
+    /** P0-2D — submit campaign-plan generation to the worker; returns a job (202).
+     *  Prefer `generateAndAwait`, which polls the job then fetches the completed
+     *  plan (with its per-day share URLs). */
+    generate: (payload: GenerateCampaignPayload, opts?: { idempotencyKey?: string }) =>
+      request<GenerationJob>("/api/v1/campaigns/generate", {
         method: "POST",
         body: JSON.stringify(payload),
+        headers: opts?.idempotencyKey
+          ? { "X-Idempotency-Key": opts.idempotencyKey }
+          : undefined,
       }),
+    /** Submit → poll the job → fetch the finished campaign plan. On failure
+     *  throws an ApiError whose `body` carries `{ category }` so the UI can tell
+     *  a terminal day-count mismatch (CampaignPlanIncompleteError) from other
+     *  failures. */
+    generateAndAwait: async (
+      payload: GenerateCampaignPayload,
+      opts?: { onStatus?: (status: GenerationJobStatus) => void },
+    ): Promise<CampaignPlan> => {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      const job = await request<GenerationJob>("/api/v1/campaigns/generate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "X-Idempotency-Key": idempotencyKey },
+      });
+      opts?.onStatus?.(job.status);
+      const deadline = Date.now() + 120_000;
+      let current: GenerationJob = job;
+      while (current.status === "queued" || current.status === "running") {
+        if (Date.now() > deadline) {
+          throw new ApiError(
+            "Generation is taking longer than expected. Please try again.",
+            504,
+            null,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+        current = await request<GenerationJob>(`/api/v1/jobs/${job.id}`);
+        opts?.onStatus?.(current.status);
+      }
+      if (current.status !== "completed" || !current.result_content_id) {
+        throw new ApiError(
+          current.error_message || "Campaign generation failed. Please try again.",
+          502,
+          { category: current.error_category },
+        );
+      }
+      return request<CampaignPlan>(`/api/v1/campaigns/${current.result_content_id}`);
+    },
     list: async (params: {
       saved_only?: boolean;
       campaign_type?: CampaignType;
@@ -3461,11 +3744,59 @@ export const api = {
       request<null>(`/api/v1/campaigns/${id}`, { method: "DELETE" }),
   },
   visuals: {
-    generate: (payload: GenerateVisualPayload) =>
-      request<GeneratedVisual>("/api/v1/visuals/generate", {
+    /** P0-2C — submit visual generation to the worker; returns a job (202).
+     *  Prefer `generateAndAwait`, which polls + fetches the completed visual
+     *  (with its auto-rendered image). The image render is STRICT: for image
+     *  types a render failure fails the job. */
+    generate: (payload: GenerateVisualPayload, opts?: { idempotencyKey?: string }) =>
+      request<GenerationJob>("/api/v1/visuals/generate", {
         method: "POST",
         body: JSON.stringify(payload),
+        headers: opts?.idempotencyKey
+          ? { "X-Idempotency-Key": opts.idempotencyKey }
+          : undefined,
       }),
+    /** Submit → poll the job → fetch the finished visual (its auto-rendered
+     *  image is in `renders`). On failure throws an ApiError whose `body`
+     *  carries `{ category }` so the UI can tell quota exhaustion
+     *  (VisualImageQuotaExhaustedError) from provider failure. */
+    generateAndAwait: async (
+      payload: GenerateVisualPayload,
+      opts?: { onStatus?: (status: GenerationJobStatus) => void },
+    ): Promise<GeneratedVisual> => {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      const job = await request<GenerationJob>("/api/v1/visuals/generate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "X-Idempotency-Key": idempotencyKey },
+      });
+      opts?.onStatus?.(job.status);
+      const deadline = Date.now() + 120_000;
+      let current: GenerationJob = job;
+      while (current.status === "queued" || current.status === "running") {
+        if (Date.now() > deadline) {
+          throw new ApiError(
+            "Generation is taking longer than expected. Please try again.",
+            504,
+            null,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+        current = await request<GenerationJob>(`/api/v1/jobs/${job.id}`);
+        opts?.onStatus?.(current.status);
+      }
+      if (current.status !== "completed" || !current.result_content_id) {
+        throw new ApiError(
+          current.error_message || "Visual generation failed. Please try again.",
+          502,
+          { category: current.error_category },
+        );
+      }
+      return request<GeneratedVisual>(
+        `/api/v1/visuals/${current.result_content_id}`,
+      );
+    },
     list: async (params: {
       saved_only?: boolean;
       visual_type?: VisualType;
@@ -3504,11 +3835,58 @@ export const api = {
       request<RenderQuotaStatus>("/api/v1/visuals/render-quota"),
   },
   ads: {
-    generate: (payload: GenerateAdPayload) =>
-      request<GeneratedAd>("/api/v1/ads/generate", {
+    /** P0-2B — submit ad generation to the worker; returns a job (202).
+     *  Prefer `generateAndAwait`, which polls + fetches the ad + image status. */
+    generate: (payload: GenerateAdPayload, opts?: { idempotencyKey?: string }) =>
+      request<GenerationJob>("/api/v1/ads/generate", {
         method: "POST",
         body: JSON.stringify(payload),
+        headers: opts?.idempotencyKey
+          ? { "X-Idempotency-Key": opts.idempotencyKey }
+          : undefined,
       }),
+    /** Submit → poll the job → fetch the finished ad. The companion image is
+     *  best-effort: `imageRender` reports rendered / quota_exhausted /
+     *  provider_failed so the UI can show a notice. A per-call idempotency key
+     *  makes an accidental double-submit reuse the same job. */
+    generateAndAwait: async (
+      payload: GenerateAdPayload,
+      opts?: { onStatus?: (status: GenerationJobStatus) => void },
+    ): Promise<{ ad: GeneratedAd; imageRender: ImageRenderStatus | null }> => {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      const job = await request<GenerationJob>("/api/v1/ads/generate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "X-Idempotency-Key": idempotencyKey },
+      });
+      opts?.onStatus?.(job.status);
+      const deadline = Date.now() + 120_000;
+      let current: GenerationJob = job;
+      while (current.status === "queued" || current.status === "running") {
+        if (Date.now() > deadline) {
+          throw new ApiError(
+            "Generation is taking longer than expected. Please try again.",
+            504,
+            null,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+        current = await request<GenerationJob>(`/api/v1/jobs/${job.id}`);
+        opts?.onStatus?.(current.status);
+      }
+      if (current.status !== "completed" || !current.result_content_id) {
+        throw new ApiError(
+          current.error_message || "Ad generation failed. Please try again.",
+          502,
+          null,
+        );
+      }
+      const ad = await request<GeneratedAd>(
+        `/api/v1/ads/${current.result_content_id}`,
+      );
+      return { ad, imageRender: current.result_summary?.image_render ?? null };
+    },
     list: async (params: {
       saved_only?: boolean;
       ad_type?: AdType;
@@ -3535,11 +3913,62 @@ export const api = {
       request<null>(`/api/v1/ads/${id}`, { method: "DELETE" }),
   },
   content: {
-    generate: (payload: GenerateContentPayload) =>
-      request<GeneratedContent>("/api/v1/content/generate", {
+    /** P0-2A — submit content generation to the worker; returns a job (202).
+     *  Prefer `generateAndAwait` which also polls + fetches the result. */
+    generate: (payload: GenerateContentPayload, opts?: { idempotencyKey?: string }) =>
+      request<GenerationJob>("/api/v1/content/generate", {
         method: "POST",
         body: JSON.stringify(payload),
+        headers: opts?.idempotencyKey
+          ? { "X-Idempotency-Key": opts.idempotencyKey }
+          : undefined,
       }),
+    /** Submit → poll the job → fetch the finished content. A per-call
+     *  idempotency key makes an accidental double-submit reuse the same job
+     *  (no duplicate generation). `onStatus` drives a progress indicator. */
+    generateAndAwait: async (
+      payload: GenerateContentPayload,
+      opts?: {
+        onStatus?: (status: GenerationJobStatus) => void;
+        /** P0-5D — receive the terminal job (its id drives the recommendation
+         *  read). Optional + non-breaking; the asset is still the return value. */
+        onJob?: (job: GenerationJob) => void;
+      },
+    ): Promise<GeneratedContent> => {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      const job = await request<GenerationJob>("/api/v1/content/generate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "X-Idempotency-Key": idempotencyKey },
+      });
+      opts?.onStatus?.(job.status);
+      const deadline = Date.now() + 120_000; // bounded client-side wait
+      let current: GenerationJob = job;
+      while (current.status === "queued" || current.status === "running") {
+        if (Date.now() > deadline) {
+          throw new ApiError(
+            "Generation is taking longer than expected. Please try again.",
+            504,
+            null,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+        current = await request<GenerationJob>(`/api/v1/jobs/${job.id}`);
+        opts?.onStatus?.(current.status);
+      }
+      opts?.onJob?.(current);
+      if (current.status !== "completed" || !current.result_content_id) {
+        throw new ApiError(
+          current.error_message || "Generation failed. Please try again.",
+          502,
+          null,
+        );
+      }
+      return request<GeneratedContent>(
+        `/api/v1/content/${current.result_content_id}`,
+      );
+    },
     byId: (id: string) =>
       request<GeneratedContent>(`/api/v1/content/${id}`),
     list: async (params: {
@@ -3853,6 +4282,28 @@ export const api = {
         method: "POST",
         body: JSON.stringify({}),
       }),
+  },
+  notifications: {
+    /**
+     * Notification settings (P0-6A / P0-6A.1): the authoritative server-side
+     * preference matrix, the proactive weekly-brief pause/resume, and the user's
+     * own delivery history. Tenant + user are resolved server-side; a user only
+     * ever reads/writes their own rows.
+     */
+    catalog: () => request<NotificationCatalog>("/api/v1/notifications/catalog"),
+    getPreferences: () => request<PreferenceMatrix>("/api/v1/notifications/preferences"),
+    updatePreferences: (updates: NotificationPreferenceUpdate[]) =>
+      request<PreferenceMatrix>("/api/v1/notifications/preferences", {
+        method: "PUT",
+        body: JSON.stringify({ updates }),
+      }),
+    deliveries: (limit = 50) =>
+      request<NotificationDeliveryList>(`/api/v1/notifications/deliveries?limit=${limit}`),
+    weeklyBriefState: () => request<WeeklyBriefState>("/api/v1/notifications/weekly-brief"),
+    pauseWeeklyBrief: () =>
+      request<WeeklyBriefState>("/api/v1/notifications/weekly-brief/pause", { method: "POST", body: "{}" }),
+    resumeWeeklyBrief: () =>
+      request<WeeklyBriefState>("/api/v1/notifications/weekly-brief/resume", { method: "POST", body: "{}" }),
   },
   system: {
     /** Storage capability — whether durable object storage is configured. */
@@ -4893,7 +5344,178 @@ export const api = {
       byId: (id: string) => request<CreativeBrief>(`/api/v1/creative/briefs/${id}`),
     },
   },
+
+  /**
+   * CS-3 — Creative Model Gateway (image MVP). Drives the existing CS-1 gateway:
+   * capability registry + explainable auto/manual/compare selection. Credentials
+   * never leave the server; the client only ever sends a prompt + model choice.
+   */
+  creativeGateway: {
+    listModels: async (): Promise<GatewayModel[]> => {
+      const items = await request<GatewayModel[]>("/api/v1/creative/gateway/models");
+      return items;
+    },
+    /**
+     * CS-4.1b.4 — submit ONE logical generation. The caller owns the key: one key
+     * per Generate action, reused verbatim (with the identical payload) on every
+     * retry, so the server can return the existing job instead of a second paid
+     * generation. There is deliberately no keyless variant.
+     */
+    submit: async (
+      payload: GatewayGenerateRequest,
+      opts: { idempotencyKey: string; signal?: AbortSignal },
+    ): Promise<GatewaySubmission> => {
+      if (!GATEWAY_KEY_PATTERN.test(opts.idempotencyKey)) {
+        throw new Error("Invalid idempotency key."); // never sent malformed
+      }
+      const res = await requestWithResponse<GatewaySubmitJob>(GATEWAY_GENERATIONS_PATH, {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "Idempotency-Key": opts.idempotencyKey },
+        signal: opts.signal,
+      });
+      return {
+        job: res.data,
+        httpStatus: res.status,
+        location: res.headers.get("Location"),
+        retryAfter: res.headers.get("Retry-After"),
+      };
+    },
+    /** Poll a job through the tenant-scoped GET. A server-supplied `Location` is
+     *  used only after it is proven to be exactly that job's gateway endpoint on
+     *  the configured API origin — see `resolveGatewayPollPath`. */
+    pollJob: async (location: string | null, jobId: string): Promise<GatewayJob> =>
+      request<GatewayJob>(resolveGatewayPollPath(location, jobId).path),
+    getJob: (id: string) =>
+      request<GatewayJob>(`/api/v1/creative/gateway/generations/${id}`),
+    history: async (): Promise<GatewayJob[]> => {
+      const res = await request<{ items: GatewayJob[] }>(
+        "/api/v1/creative/gateway/generations",
+      );
+      return res.items;
+    },
+  },
 };
+
+// ---------- CS-3: Creative Model Gateway types ----------
+
+export type GatewayMode = "auto" | "manual" | "compare";
+
+export interface GatewayModel {
+  model_id: string;
+  provider: string;
+  task: string;
+  display_name: string;
+  output_kind: string;
+  available: boolean;
+  verified: boolean;
+  aspect_ratios: string[];
+  resolutions: string[];
+  cost_cents: number | null;
+  cost_unit: string | null;
+  unavailable_reason: string | null;
+}
+
+export interface GatewayGenerateRequest {
+  mode: GatewayMode;
+  task?: "image.generate";
+  prompt: string;
+  model_ids?: string[] | null;
+  aspect_ratio?: string | null;
+  resolution?: string | null;
+}
+
+export interface GatewayModelResult {
+  model_id: string;
+  provider: string;
+  status: string;
+  /** CS-4.1a lifecycle phase (absent on older rows); see `lib/gateway-status.ts`. */
+  phase?: string | null;
+  accounting?: string | null;
+  error: string | null;
+  duration_ms: number | null;
+  cost_cents: number | null;
+  cost_unit: string | null;
+  usage_tokens: number | null;
+  width: number | null;
+  height: number | null;
+  mime_type: string | null;
+  storage_backend: string | null;
+  storage_key: string | null;
+  image_url: string | null;
+}
+
+export interface GatewayJob {
+  id: string;
+  mode: string;
+  task: string;
+  status: string;
+  explanation: string | null;
+  results: GatewayModelResult[];
+  error_message: string | null;
+  created_at: string | null;
+}
+
+/** `POST /generations` body (CS-4.1b.3). `replayed` says what THIS request did:
+ *  `false` — it created the job; `true` — the key matched an existing job, which
+ *  is returned unchanged and was not run again. Only the submit endpoint has it. */
+export interface GatewaySubmitJob extends GatewayJob {
+  replayed: boolean;
+}
+
+export interface GatewaySubmission {
+  job: GatewaySubmitJob;
+  /** 201 created · 200 settled replay · 202 replay of a still-running job. */
+  httpStatus: number;
+  /** 202 only: where to poll, and how long to wait first (raw header values). */
+  location: string | null;
+  retryAfter: string | null;
+}
+
+const GATEWAY_GENERATIONS_PATH = "/api/v1/creative/gateway/generations";
+// The server accepts 16–100 of [A-Za-z0-9_-]; a UUIDv4 is what the client mints.
+const GATEWAY_KEY_PATTERN = /^[A-Za-z0-9_-]{16,100}$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface GatewayPollTarget {
+  /** API-relative path to request (always the tenant-scoped GET for the job). */
+  path: string;
+  /** True when it came from a verified server `Location`; false when the header
+   *  was absent or REJECTED as untrusted (the canonical path is used instead). */
+  fromLocation: boolean;
+}
+
+/**
+ * The only path a gateway poll may request: the tenant-scoped GET for `jobId`.
+ *
+ * A server-supplied `Location` (relative, or absolute on the configured API
+ * origin) is accepted only if it resolves to exactly that path — no other origin,
+ * route, query string, fragment or credentials. Anything else is rejected: it is
+ * never requested, and the canonical path for the job id the server returned is
+ * used instead, so an unexpected header can never steer the client elsewhere.
+ */
+export function resolveGatewayPollPath(
+  location: string | null,
+  jobId: string,
+): GatewayPollTarget {
+  if (!UUID_PATTERN.test(jobId)) throw new Error("Invalid generation job id.");
+  const canonical = `${GATEWAY_GENERATIONS_PATH}/${jobId.toLowerCase()}`;
+  if (!location) return { path: canonical, fromLocation: false };
+  try {
+    const base = new URL(`${API_URL}/`);
+    const target = new URL(location, base);
+    const trusted =
+      target.origin === base.origin &&
+      target.pathname.toLowerCase() === canonical &&
+      !target.search &&
+      !target.hash &&
+      !target.username &&
+      !target.password;
+    return { path: canonical, fromLocation: trusted };
+  } catch {
+    return { path: canonical, fromLocation: false };
+  }
+}
 
 // ---------- Performance Intelligence (Phase 9.1) ----------
 

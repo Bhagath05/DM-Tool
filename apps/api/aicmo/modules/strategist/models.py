@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import String, Text
+from sqlalchemy import Index, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -18,6 +18,11 @@ from aicmo.db.base import Base, TenantMixin, TimestampMixin
 
 class MarketingStrategyRecord(Base, TimestampMixin, TenantMixin):
     __tablename__ = "marketing_strategies"
+    # P0-4B — declare existing DB composite index (brand_id single-col index
+    # stays; the DB keeps it, so it is not redundant here).
+    __table_args__ = (
+        Index("ix_marketing_strategies_brand_created", "brand_id", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4

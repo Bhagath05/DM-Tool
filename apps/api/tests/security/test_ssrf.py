@@ -11,14 +11,14 @@ from aicmo.security.ssrf import UnsafeURLError, assert_public_url
 @pytest.mark.parametrize(
     "url",
     [
-        "http://127.0.0.1/x",            # loopback
-        "http://10.0.0.5/x",             # private (RFC1918)
-        "http://192.168.1.1/x",          # private
-        "http://172.16.5.5/x",           # private
-        "http://169.254.169.254/latest", # cloud metadata (link-local)
-        "http://0.0.0.0/x",              # unspecified
-        "https://[::1]/x",               # ipv6 loopback
-        "http://localhost/x",            # blocked hostname
+        "http://127.0.0.1/x",  # loopback
+        "http://10.0.0.5/x",  # private (RFC1918)
+        "http://192.168.1.1/x",  # private
+        "http://172.16.5.5/x",  # private
+        "http://169.254.169.254/latest",  # cloud metadata (link-local)
+        "http://0.0.0.0/x",  # unspecified
+        "https://[::1]/x",  # ipv6 loopback
+        "http://localhost/x",  # blocked hostname
         "http://metadata.google.internal/x",  # blocked hostname
     ],
 )

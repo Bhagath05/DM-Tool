@@ -18,7 +18,7 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import BigInteger, Date, DateTime, Integer, String, Text, func
+from sqlalchemy import BigInteger, Date, DateTime, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -29,6 +29,17 @@ class PerformanceEvent(Base, TenantMixin):
     """One row per (creative, day) ingested from a CSV upload."""
 
     __tablename__ = "performance_events"
+    # P0-4B — declare existing DB composites; drop redundant single-col brand_id
+    # index (composites lead with brand_id).
+    __table_args__ = (
+        Index("ix_performance_events_brand_creative", "brand_id", "creative_ref"),
+        Index("ix_performance_events_brand_date", "brand_id", "event_date"),
+        Index("ix_performance_events_upload", "brand_id", "upload_id"),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -86,6 +97,16 @@ class CreativeResult(Base, TenantMixin):
     """
 
     __tablename__ = "creative_results"
+    # P0-4B — declare existing DB composites (incl. unique); drop redundant
+    # single-col brand_id index (composites lead with brand_id).
+    __table_args__ = (
+        Index("ix_creative_results_brand_creative", "brand_id", "creative_ref", unique=True),
+        Index("ix_creative_results_brand_platform", "brand_id", "platform"),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -144,6 +165,15 @@ class PerformanceDiagnostic(Base, TenantMixin):
     """
 
     __tablename__ = "performance_diagnostics"
+    # P0-4B — declare existing DB composite; drop redundant single-col brand_id
+    # index (composite leads with brand_id).
+    __table_args__ = (
+        Index("ix_perf_diag_brand_status", "brand_id", "status", "created_at"),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4

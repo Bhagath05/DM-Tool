@@ -104,9 +104,13 @@ export function InlineImageRender({
 
       // Reuse the existing brief unless the user asked to start over.
       let activeBrief = brief;
+      // P0-2C — a fresh async generation ALREADY auto-renders the brief's image
+      // (strict). Use that render instead of issuing a second /render call,
+      // which previously double-rendered (2× provider cost + 2× daily cap).
+      let rendered: RenderedVisual | null = null;
       if (regenerateBrief || activeBrief === null) {
         setPhase("brief");
-        activeBrief = await api.visuals.generate({
+        activeBrief = await api.visuals.generateAndAwait({
           visual_type: "ad_creative",
           platform: resolvedPlatform,
           goal,
@@ -114,11 +118,16 @@ export function InlineImageRender({
           ...(landingPageId ? { landing_page_id: landingPageId } : {}),
         });
         setBrief(activeBrief);
+        rendered = activeBrief.renders?.[0] ?? null;
       }
-      setPhase("render");
-      const rendered = await api.visuals.render(activeBrief.id, {
-        quality: "standard",
-      });
+      if (rendered === null) {
+        // Reusing an existing brief → render a fresh image via the (still
+        // synchronous) manual re-render endpoint.
+        setPhase("render");
+        rendered = await api.visuals.render(activeBrief.id, {
+          quality: "standard",
+        });
+      }
       setLatestRender(rendered);
       setPhase("done");
       void loadQuota();

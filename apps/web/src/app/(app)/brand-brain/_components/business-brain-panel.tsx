@@ -30,6 +30,35 @@ const KIND_LABEL: Record<string, string> = {
   recommendation: "Recommendation",
 };
 
+// P0-6B: the backend "know / don't-know" lists are internal field keys
+// (`business_name`, `evidence:audience`, …). Present them as plain-English
+// labels — the KNOW / DON'T-KNOW framework and its contents are unchanged, only
+// the wording a first-time owner reads. Any unmapped key is humanized, never
+// shown raw.
+const BRAIN_KEY_LABEL: Record<string, string> = {
+  business_name: "Business name",
+  website: "Website",
+  industry: "Industry",
+  target_audience: "Target audience",
+  brand_tone: "Brand voice",
+  products_services: "Products & services",
+  positioning: "Positioning",
+  "evidence:business": "Verified business facts",
+  "evidence:audience": "Audience insights",
+  "evidence:market": "Market insights",
+  "evidence:marketing": "Marketing insights",
+};
+
+export function brainKeyLabel(key: string): string {
+  if (BRAIN_KEY_LABEL[key]) return BRAIN_KEY_LABEL[key];
+  if (key.startsWith("evidence:")) {
+    const cat = key.slice("evidence:".length).replace(/[_-]/g, " ").trim();
+    return cat ? `${cat.charAt(0).toUpperCase()}${cat.slice(1)} insights` : "Research insights";
+  }
+  const words = key.replace(/[_-]/g, " ").trim();
+  return words ? `${words.charAt(0).toUpperCase()}${words.slice(1)}` : key;
+}
+
 export function BusinessBrainPanel() {
   const tenant = useTenant();
   const canSetup = tenant.can("settings.manage");
@@ -168,7 +197,7 @@ export function BusinessBrainPanel() {
   return (
     <section className="space-y-6 rounded-xl border border-border bg-card/40 p-5">
       <SectionHeading
-        heading="Business Brain"
+        heading="Research & evidence"
         description="Evidence-backed understanding of your business — facts stay facts, hypotheses stay hypotheses."
       />
 
@@ -240,7 +269,7 @@ export function BusinessBrainPanel() {
             ) : (
               <ul className="list-inside list-disc text-sm text-muted-foreground">
                 {summary.known.map((k) => (
-                  <li key={k}>{k}</li>
+                  <li key={k}>{brainKeyLabel(k)}</li>
                 ))}
               </ul>
             )}
@@ -252,7 +281,7 @@ export function BusinessBrainPanel() {
             ) : (
               <ul className="list-inside list-disc text-sm text-muted-foreground">
                 {summary.unknown.map((k) => (
-                  <li key={k}>{k}</li>
+                  <li key={k}>{brainKeyLabel(k)}</li>
                 ))}
               </ul>
             )}

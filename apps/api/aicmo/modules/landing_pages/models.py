@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import Boolean, ForeignKey, Integer, String
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, UniqueConstraint, desc
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -24,9 +24,21 @@ class LandingPage(Base, TimestampMixin, TenantMixin):
     """
 
     __tablename__ = "landing_pages"
+    # P0-4B — declare existing DB objects (composite index + split slug's
+    # unique index into a non-unique Index + a named UniqueConstraint); drop
+    # the redundant single-col brand_id index (composite leads with brand_id).
+    # user_id's single-col index stays (genuine; no composite covers it).
+    __table_args__ = (
+        Index("ix_landing_pages_brand_id_created_at", "brand_id", desc("created_at")),
+        Index("ix_landing_pages_slug", "slug"),
+        UniqueConstraint("slug", name="uq_landing_pages_slug"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
     )
     user_id: Mapped[str] = mapped_column(String(255), index=True)
     business_profile_id: Mapped[uuid.UUID] = mapped_column(
@@ -36,7 +48,7 @@ class LandingPage(Base, TimestampMixin, TenantMixin):
     )
 
     # URL slug. Globally unique because `/p/{slug}` is a flat namespace.
-    slug: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    slug: Mapped[str] = mapped_column(String(80))
     title: Mapped[str] = mapped_column(String(255))
 
     # draft | published — drafts return 404 to anonymous traffic.

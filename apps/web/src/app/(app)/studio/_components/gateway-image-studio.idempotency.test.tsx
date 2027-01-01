@@ -1,0 +1,723 @@
+/**
+ * CS-4.1b.4 — Creative Studio idempotency behaviour, end to end in the component.
+ *
+ * The gateway API is mocked (no real API or provider calls). The real key-lifecycle,
+ * retry and polling logic runs; only its sleeps and clock are made instant and
+ * recorded so Retry-After and the bounded window can be asserted deterministically.
+ */
+
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { GatewayJob, GatewayModel, GatewaySubmission } from "@/lib/api";
+
+const listModelsMock = vi.fn();
+const submitMock = vi.fn();
+const pollJobMock = vi.fn();
+const historyMock = vi.fn();
+
+vi.mock("@/lib/api", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
+  return {
+    ...actual,
+    api: {
+      creativeGateway: {
+        listModels: () => listModelsMock(),
+        submit: (p: unknown, o: unknown) => submitMock(p, o),
+        pollJob: (l: unknown, id: unknown) => pollJobMock(l, id),
+        getJob: vi.fn(),
+        history: () => historyMock(),
+      },
+    },
+  };
+});
+
+const timing = vi.hoisted(() => ({ slept: [] as number[], clock: 0 }));
+
+vi.mock("@/lib/gateway-generation", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/gateway-generation")>(
+    "@/lib/gateway-generation",
+  );
+  const fastSleep = async (ms: number) => {
+    timing.slept.push(ms);
+    timing.clock += ms;
+    await Promise.resolve();
+  };
+  return {
+    ...actual,
+    submitAttempt: (a: Parameters<typeof actual.submitAttempt>[0], d: Parameters<typeof actual.submitAttempt>[1]) =>
+      actual.submitAttempt(a, { ...d, sleepFn: fastSleep }),
+    pollUntilSettled: (
+      id: string, l: string | null, r: string | null,
+      d: Parameters<typeof actual.pollUntilSettled>[3],
+    ) => actual.pollUntilSettled(id, l, r, { ...d, sleepFn: fastSleep, now: () => timing.clock }),
+  };
+});
+
+import { ApiError } from "@/lib/api";
+
+import { GatewayImageStudio } from "./gateway-image-studio";
+
+const JOB_ID = "3f2b8c1e-7d4a-4f6b-9c0e-1a2b3c4d5e6f";
+const LOCATION = `/api/v1/creative/gateway/generations/${JOB_ID}`;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+const MODEL: GatewayModel = {
+  model_id: "gpt-image-2.6-sunburst", provider: "openai", task: "image.generate",
+  display_name: "OpenAI GPT Image 2.6 Sunburst", output_kind: "generative_image",
+  available: true, verified: true, aspect_ratios: ["1:1", "16:9"], resolutions: ["standard"],
+  cost_cents: null, cost_unit: null, unavailable_reason: null,
+};
+
+function job(status: string, id = JOB_ID): GatewayJob {
+  return {
+    id, mode: "auto", task: "image.generate", status,
+    explanation: "Auto selected OpenAI GPT Image 2.6 Sunburst.",
+    results: status === "running" ? [] : [{
+      model_id: MODEL.model_id, provider: "openai", status: "succeeded", error: null,
+      duration_ms: 3400, cost_cents: null, cost_unit: null, usage_tokens: 1234,
+      width: 1024, height: 1024, mime_type: "image/png", storage_backend: "local",
+      storage_key: "k", image_url: "/api/v1/media/creative?key=k&exp=1&sig=abc",
+    }],
+    error_message: null, created_at: null,
+  };
+}
+
+function reply(status: string, httpStatus: number, replayed: boolean, extra: Partial<GatewaySubmission> = {}): GatewaySubmission {
+  return { job: { ...job(status), replayed }, httpStatus, location: null, retryAfter: null, ...extra };
+}
+
+const networkDown = () => new TypeError("Failed to fetch");
+
+function sentKeys(): string[] {
+  return submitMock.mock.calls.map((c) => (c[1] as { idempotencyKey: string }).idempotencyKey);
+}
+
+async function ready() {
+  render(<GatewayImageStudio />);
+  await screen.findByText(/automatically pick/i);
+}
+
+async function describeImage(text: string) {
+  const box = screen.getByLabelText(/image description/i);
+  await userEvent.clear(box);
+  await userEvent.type(box, text);
+}
+
+const generateButton = () => screen.getByRole("button", { name: /generate image|generating|checking/i });
+
+beforeEach(() => {
+  timing.slept.length = 0;
+  timing.clock = 0;
+  listModelsMock.mockResolvedValue([MODEL]);
+  historyMock.mockResolvedValue([]);
+});
+
+afterEach(() => {
+  vi.clearAllMocks();
+  submitMock.mockReset();
+  pollJobMock.mockReset();
+});
+
+// =========================================================================
+//  Key lifecycle
+// =========================================================================
+describe("idempotency keys", () => {
+  it("sends a fresh UUID key with the unchanged request payload", async () => {
+    submitMock.mockResolvedValue(reply("succeeded", 201, false));
+    await ready();
+    await describeImage("a latte on a wooden table");
+    await userEvent.click(generateButton());
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(submitMock).toHaveBeenCalledTimes(1);
+    const [payload, opts] = submitMock.mock.calls[0];
+    expect(opts.idempotencyKey).toMatch(UUID);
+    expect(payload).toEqual({
+      mode: "auto", task: "image.generate", prompt: "a latte on a wooden table",
+      model_ids: null, aspect_ratio: "1:1", resolution: "standard",
+    });
+  });
+
+  it("a same-frame double click sends ONE request", async () => {
+    let resolve!: (value: GatewaySubmission) => void;
+    submitMock.mockReturnValue(new Promise((r) => { resolve = r; }));
+    await ready();
+    await describeImage("a latte");
+    const button = generateButton();
+    act(() => {
+      fireEvent.click(button);
+      fireEvent.click(button); // before React re-renders the disabled state
+    });
+    await act(async () => resolve(reply("succeeded", 201, false)));
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("each new Generate action gets a different key, even for an identical prompt", async () => {
+    submitMock.mockResolvedValue(reply("succeeded", 201, false));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await screen.findByRole("img", { name: /generated by/i });
+    await userEvent.click(generateButton());
+    await waitFor(() => expect(submitMock).toHaveBeenCalledTimes(2));
+    const [first, second] = sentKeys();
+    expect(second).not.toBe(first);
+  });
+
+  it("never shows the key to the user", async () => {
+    submitMock.mockResolvedValue(reply("succeeded", 201, false));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(document.body.textContent).not.toContain(sentKeys()[0]);
+  });
+});
+
+// =========================================================================
+//  Retries and ambiguous outcomes
+// =========================================================================
+describe("retries", () => {
+  it("a dropped connection is retried with the SAME key and payload", async () => {
+    submitMock
+      .mockRejectedValueOnce(networkDown())
+      .mockResolvedValueOnce(reply("succeeded", 200, true));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(submitMock).toHaveBeenCalledTimes(2);
+    expect(new Set(sentKeys()).size).toBe(1);
+    expect(submitMock.mock.calls[1][0]).toEqual(submitMock.mock.calls[0][0]);
+  });
+
+  it("after bounded retries it says it couldn't confirm, and 'Check again' reuses the key", async () => {
+    submitMock
+      .mockRejectedValueOnce(networkDown())
+      .mockRejectedValueOnce(new ApiError("Bad gateway", 502, null))
+      .mockRejectedValueOnce(networkDown())
+      .mockResolvedValueOnce(reply("succeeded", 200, true));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(await screen.findByText(/couldn't confirm whether your image was created/i)).toBeInTheDocument();
+    expect(submitMock).toHaveBeenCalledTimes(3); // bounded
+    await userEvent.click(screen.getByRole("button", { name: /check again/i }));
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(submitMock).toHaveBeenCalledTimes(4);
+    expect(new Set(sentKeys()).size).toBe(1); // one logical request, one key
+  });
+
+  it("pressing Generate again with the SAME request while unconfirmed is a retry (same key)", async () => {
+    submitMock.mockRejectedValueOnce(networkDown()).mockRejectedValueOnce(networkDown())
+      .mockRejectedValueOnce(networkDown()).mockResolvedValueOnce(reply("succeeded", 200, true));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await screen.findByText(/couldn't confirm/i);
+    await userEvent.click(generateButton());
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(new Set(sentKeys()).size).toBe(1);
+  });
+
+  it("a CHANGED request after an unconfirmed one gets a new key", async () => {
+    submitMock.mockRejectedValueOnce(networkDown()).mockRejectedValueOnce(networkDown())
+      .mockRejectedValueOnce(networkDown()).mockResolvedValueOnce(reply("succeeded", 201, false));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await screen.findByText(/couldn't confirm/i);
+    await describeImage("a cappuccino");
+    await userEvent.click(generateButton());
+    await screen.findByRole("img", { name: /generated by/i });
+    const keys = sentKeys();
+    expect(keys[3]).not.toBe(keys[0]);
+    expect(submitMock.mock.calls[3][0].prompt).toBe("a cappuccino");
+  });
+
+  it.each([
+    [new ApiError("forbidden", 403, null), /don't have permission/i],
+    [new ApiError("invalid", 400, { detail: "x", code: "idempotency_key_invalid" }), /something went wrong sending/i],
+    [new ApiError("No verified model", 409, { detail: "No verified model" }), /no verified model/i],
+  ])("a definitive rejection is not retried (%s)", async (error, message) => {
+    submitMock.mockRejectedValue(error);
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a reused-key conflict asks the user to try again, and the next try uses a new key", async () => {
+    submitMock
+      .mockRejectedValueOnce(new ApiError("This request key was already used.", 409,
+        { detail: "This request key was already used.", code: "idempotency_key_reused" }))
+      .mockResolvedValueOnce(reply("succeeded", 201, false));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(await screen.findByText(/something changed while we were sending/i)).toBeInTheDocument();
+    expect(submitMock).toHaveBeenCalledTimes(1); // never auto-resubmitted
+    await userEvent.click(generateButton());
+    await screen.findByRole("img", { name: /generated by/i });
+    const [first, second] = sentKeys();
+    expect(second).not.toBe(first);
+  });
+});
+
+// =========================================================================
+//  Replay contract
+// =========================================================================
+describe("replays", () => {
+  it("a settled replay (200, replayed=true) shows the existing result with a plain note", async () => {
+    submitMock.mockResolvedValue(reply("succeeded", 200, true));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(
+      await screen.findByText(/^your image is ready\. this was already requested, so nothing new was generated or charged\.$/i),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("img", { name: /generated by/i })).toHaveLength(1);
+    expect(pollJobMock).not.toHaveBeenCalled();
+  });
+
+  it("a new job (201, replayed=false) shows no replay note", async () => {
+    submitMock.mockResolvedValue(reply("succeeded", 201, false));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(screen.queryByText(/already requested/i)).not.toBeInTheDocument();
+    expect(pollJobMock).not.toHaveBeenCalled(); // no unnecessary polling
+  });
+});
+
+// =========================================================================
+//  HTTP 202 polling
+// =========================================================================
+describe("polling a running job (202)", () => {
+  it("polls the supplied Location after Retry-After and stops when settled", async () => {
+    submitMock.mockResolvedValue(reply("running", 202, true, { location: LOCATION, retryAfter: "2" }));
+    pollJobMock.mockResolvedValueOnce(job("running")).mockResolvedValueOnce(job("succeeded"));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(
+      await screen.findByText(/^your image is ready\. this was already requested, so nothing new was generated or charged\.$/i),
+    ).toBeInTheDocument();
+    expect(pollJobMock).toHaveBeenCalledTimes(2);
+    for (const call of pollJobMock.mock.calls) expect(call).toEqual([LOCATION, JOB_ID]);
+    expect(timing.slept).toEqual([2_000, 2_000]); // Retry-After respected
+    expect(submitMock).toHaveBeenCalledTimes(1); // never resubmitted
+  });
+
+  it("a long-running job pauses checks (not a failure), and 'Check status' resumes without resubmitting", async () => {
+    submitMock.mockResolvedValue(reply("running", 202, true, { location: LOCATION, retryAfter: "2" }));
+    pollJobMock.mockResolvedValue(job("running"));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(await screen.findByText(/status checks paused/i)).toBeInTheDocument();
+    expect(screen.queryByText(/failed/i)).not.toBeInTheDocument();
+    const bounded = pollJobMock.mock.calls.length;
+    expect(bounded).toBe(90); // 3-minute window / 2 s
+    pollJobMock.mockReset();
+    pollJobMock.mockResolvedValue(job("succeeded"));
+    await userEvent.click(screen.getByRole("button", { name: /check status/i }));
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(pollJobMock).toHaveBeenCalledWith(LOCATION, JOB_ID);
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("starting checks twice for the same job runs ONE polling loop", async () => {
+    submitMock.mockResolvedValue(reply("running", 202, true, { location: LOCATION, retryAfter: "2" }));
+    pollJobMock.mockResolvedValue(job("running"));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await screen.findByText(/status checks paused/i);
+    pollJobMock.mockReset();
+    let release!: (j: GatewayJob) => void;
+    pollJobMock.mockReturnValue(new Promise((r) => { release = r; }));
+    const resume = screen.getByRole("button", { name: /check status/i });
+    act(() => {
+      fireEvent.click(resume);
+      fireEvent.click(resume); // same frame
+    });
+    await waitFor(() => expect(pollJobMock).toHaveBeenCalledTimes(1));
+    await act(async () => release(job("succeeded")));
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(pollJobMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("losing access to the job stops checks and never resubmits", async () => {
+    submitMock.mockResolvedValue(reply("running", 202, true, { location: LOCATION, retryAfter: "2" }));
+    pollJobMock.mockRejectedValue(new ApiError("not found", 404, null));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(await screen.findByText(/can't check on this image any more/i)).toBeInTheDocument();
+    expect(pollJobMock).toHaveBeenCalledTimes(1);
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaving the page stops polling and submits nothing", async () => {
+    submitMock.mockResolvedValue(reply("running", 202, true, { location: LOCATION, retryAfter: "2" }));
+    let release!: (j: GatewayJob) => void;
+    pollJobMock.mockReturnValueOnce(new Promise((r) => { release = r; }));
+    pollJobMock.mockResolvedValue(job("running"));
+    const { unmount } = render(<GatewayImageStudio />);
+    await screen.findByText(/automatically pick/i);
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await waitFor(() => expect(pollJobMock).toHaveBeenCalledTimes(1)); // a check is in flight
+    unmount(); // leave the page mid-check
+    await act(async () => release(job("running"))); // the in-flight check answers "running"
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pollJobMock).toHaveBeenCalledTimes(1); // no further checks after leaving
+    expect(submitMock).toHaveBeenCalledTimes(1); // and nothing was resubmitted
+  });
+});
+
+// =========================================================================
+//  CS-4.1b.5.1 — truthful status messages (F2), recovery monitoring (F3) and
+//  friendly status labels (F4), with realistic per-status result rows.
+// =========================================================================
+type Row = GatewayJob["results"][number];
+
+const IMAGE_URL = "/api/v1/media/creative?key=k&exp=1&sig=abc";
+const RAW_PROVIDER_ERROR = "openai.BadRequestError: 400 upstream_error request_id=req_9xyz";
+
+function row(phase: string, status: string, extra: Partial<Row> = {}): Row {
+  const stored = phase === "stored";
+  return {
+    model_id: MODEL.model_id, provider: "openai", status, phase, accounting: stored ? "recorded" : null,
+    error: stored ? null : RAW_PROVIDER_ERROR, duration_ms: 3400, cost_cents: 4, cost_unit: "image",
+    usage_tokens: 1234, width: stored ? 1024 : null, height: stored ? 1024 : null,
+    mime_type: stored ? "image/png" : null, storage_backend: stored ? "local" : null,
+    storage_key: stored ? "k" : null, image_url: stored ? IMAGE_URL : null, ...extra,
+  };
+}
+
+const ROWS: Record<string, Row[]> = {
+  running: [],
+  recovering: [row("storage_pending", "pending")],
+  succeeded: [row("stored", "succeeded")],
+  failed: [row("provider_failed", "failed")],
+  outcome_unknown: [row("provider_unknown", "unknown")],
+};
+
+function realJob(status: string, replayed = false): GatewayJob & { replayed: boolean } {
+  return { ...job(status), results: ROWS[status] ?? [], replayed };
+}
+
+function realReply(status: string, httpStatus: number, replayed = false, extra: Partial<GatewaySubmission> = {}) {
+  return { job: realJob(status, replayed), httpStatus, location: null, retryAfter: null, ...extra };
+}
+
+const notice = () => screen.queryByRole("status");
+const badge = () => document.querySelector<HTMLElement>("[data-status]");
+
+describe("F2 · F4 — the notice and badge always reflect the job's ACTUAL status", () => {
+  it.each([
+    ["succeeded", 201, false, /^your image is ready\.$/i, "Completed"],
+    ["failed", 201, false, /couldn't be generated/i, "Failed"],
+    ["outcome_unknown", 201, false, /couldn't confirm the generation outcome/i, "Status uncertain"],
+    ["failed", 200, true, /couldn't be generated.*already requested, so nothing new was generated or charged/i, "Failed"],
+    ["outcome_unknown", 200, true, /couldn't confirm the generation outcome.*already requested/i, "Status uncertain"],
+    ["succeeded", 200, true, /^your image is ready\. this was already requested/i, "Completed"],
+  ] as const)("%s (HTTP %i, replayed=%s)", async (status, http, replayed, message, label) => {
+    submitMock.mockResolvedValue(realReply(status, http, replayed));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await waitFor(() => expect(notice()).toHaveTextContent(message));
+    const b = badge()!;
+    expect(b).toHaveTextContent(label);
+    expect(b.dataset.status).toBe(status); // internal value kept for diagnostics
+    if (status !== "succeeded") {
+      expect(notice()).not.toHaveTextContent(/\bready\b|\bcompleted\b/i);
+      expect(screen.queryByRole("img", { name: /generated by/i })).not.toBeInTheDocument();
+    }
+    expect(pollJobMock).not.toHaveBeenCalled(); // terminal → no polling
+  });
+
+  it("a 202 replay that ends FAILED never says the image is ready", async () => {
+    submitMock.mockResolvedValue(realReply("running", 202, true, { location: LOCATION, retryAfter: "2" }));
+    pollJobMock.mockResolvedValueOnce(realJob("running")).mockResolvedValueOnce(realJob("failed"));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await waitFor(() => expect(notice()).toHaveTextContent(/couldn't be generated/i));
+    expect(notice()).not.toHaveTextContent(/\bready\b/i);
+    expect(badge()).toHaveTextContent("Failed");
+  });
+
+  it("a 202 replay that ends OUTCOME_UNKNOWN reports uncertainty, not success", async () => {
+    submitMock.mockResolvedValue(realReply("running", 202, true, { location: LOCATION, retryAfter: "2" }));
+    pollJobMock.mockResolvedValueOnce(realJob("outcome_unknown"));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await waitFor(() => expect(notice()).toHaveTextContent(/couldn't confirm the generation outcome/i));
+    expect(notice()).not.toHaveTextContent(/\bready\b/i);
+    expect(badge()).toHaveTextContent("Status uncertain");
+  });
+
+  it("result rows show plain language, never the raw provider error, and keep the phase", async () => {
+    submitMock.mockResolvedValue(realReply("failed", 201));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await screen.findByText(/this image couldn't be generated/i);
+    expect(document.body).not.toHaveTextContent(RAW_PROVIDER_ERROR);
+    expect(document.body).not.toHaveTextContent(/BadRequestError|request_id/);
+    expect(document.querySelector("[data-phase]")?.getAttribute("data-phase")).toBe("provider_failed");
+  });
+
+  it("a success keeps the image preview, provenance and cost", async () => {
+    submitMock.mockResolvedValue(realReply("succeeded", 201));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(await screen.findByRole("img", { name: /generated by gpt-image-2\.6-sunburst/i })).toBeInTheDocument();
+    expect(screen.getByText(/open full size/i)).toBeInTheDocument();
+    expect(document.body).toHaveTextContent(/Model:\s*gpt-image-2\.6-sunburst/);
+    expect(document.body).toHaveTextContent(/Provider:\s*openai/);
+    expect(document.body).toHaveTextContent(/Cost:\s*\$0\.04/);
+  });
+
+  it("an unknown future status is shown neutrally and is never treated as finished", async () => {
+    submitMock.mockResolvedValue(realReply("reticulating", 201));
+    pollJobMock.mockResolvedValueOnce(realJob("succeeded"));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await waitFor(() => expect(notice()).toHaveTextContent(/^your image is ready\.$/i));
+    expect(pollJobMock).toHaveBeenCalledTimes(1); // it kept monitoring instead of stopping
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("F3 — recovering jobs keep being monitored until genuinely terminal", () => {
+  it("running → recovering → succeeded: shows recovery, then the image", async () => {
+    submitMock.mockResolvedValue(realReply("running", 202, true, { location: LOCATION, retryAfter: "2" }));
+    let release!: (j: GatewayJob) => void;
+    pollJobMock
+      .mockResolvedValueOnce(realJob("running"))
+      .mockResolvedValueOnce(realJob("recovering"))
+      .mockReturnValueOnce(new Promise((r) => { release = r; }));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    // Mid-recovery: a non-failure recovery message, the friendly badge, no image yet.
+    await waitFor(() => expect(notice()).toHaveTextContent(/working to recover your generated image/i));
+    expect(badge()).toHaveTextContent("Recovering");
+    expect(screen.getByText(/this image was created and is being saved/i)).toBeInTheDocument();
+    expect(screen.queryByText(/failed/i)).not.toBeInTheDocument();
+    expect(generateButton()).toBeDisabled(); // no new submission while monitoring
+    await act(async () => release(realJob("succeeded")));
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(notice()).toHaveTextContent(/^your image is ready\./i);
+    expect(badge()).toHaveTextContent("Completed");
+    expect(pollJobMock).toHaveBeenCalledTimes(3);
+    for (const call of pollJobMock.mock.calls) expect(call).toEqual([LOCATION, JOB_ID]);
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("running → recovering → failed: ends with the failure, never success", async () => {
+    submitMock.mockResolvedValue(realReply("running", 202, true, { location: LOCATION, retryAfter: "2" }));
+    pollJobMock
+      .mockResolvedValueOnce(realJob("running"))
+      .mockResolvedValueOnce(realJob("recovering"))
+      .mockResolvedValueOnce(realJob("failed"));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await waitFor(() => expect(notice()).toHaveTextContent(/couldn't be generated/i));
+    expect(badge()).toHaveTextContent("Failed");
+    expect(notice()).not.toHaveTextContent(/\bready\b/i);
+    expect(pollJobMock).toHaveBeenCalledTimes(3);
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a NEW request answered 'recovering' (storage pending) is monitored to success", async () => {
+    submitMock.mockResolvedValue(realReply("recovering", 201));
+    pollJobMock.mockResolvedValueOnce(realJob("recovering")).mockResolvedValueOnce(realJob("succeeded"));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(notice()).toHaveTextContent(/^your image is ready\.$/i);
+    // No Location on a 201 → the canonical job URL; no Retry-After → the 2 s default.
+    for (const call of pollJobMock.mock.calls) expect(call).toEqual([null, JOB_ID]);
+    expect(timing.slept).toEqual([2_000, 2_000]);
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a recovery outlasting the window pauses WITHOUT failing; 'Check status' resumes the same job", async () => {
+    submitMock.mockResolvedValue(realReply("running", 202, true, { location: LOCATION, retryAfter: "2" }));
+    pollJobMock.mockResolvedValue(realJob("recovering"));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await waitFor(() => expect(notice()).toHaveTextContent(/status checks paused.*still working to recover/i));
+    expect(pollJobMock).toHaveBeenCalledTimes(90); // the unchanged 3-minute window / 2 s
+    expect(badge()).toHaveTextContent("Recovering"); // the job id + card are kept
+    expect(screen.queryByText(/failed|couldn't be generated/i)).not.toBeInTheDocument();
+    pollJobMock.mockReset();
+    pollJobMock.mockResolvedValueOnce(realJob("recovering")).mockResolvedValueOnce(realJob("succeeded"));
+    await userEvent.click(screen.getByRole("button", { name: /check status/i }));
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(notice()).toHaveTextContent(/^your image is ready\. this was already requested/i);
+    for (const call of pollJobMock.mock.calls) expect(call).toEqual([LOCATION, JOB_ID]); // SAME job
+    expect(submitMock).toHaveBeenCalledTimes(1); // resumed, not resubmitted
+  });
+
+  it("manual resume during recovery runs ONE loop and submits nothing", async () => {
+    submitMock.mockResolvedValue(realReply("running", 202, true, { location: LOCATION, retryAfter: "2" }));
+    pollJobMock.mockResolvedValue(realJob("recovering"));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await screen.findByRole("button", { name: /check status/i });
+    pollJobMock.mockReset();
+    let release!: (j: GatewayJob) => void;
+    pollJobMock.mockReturnValue(new Promise((r) => { release = r; }));
+    const resume = screen.getByRole("button", { name: /check status/i });
+    act(() => {
+      fireEvent.click(resume);
+      fireEvent.click(resume); // same frame
+    });
+    await waitFor(() => expect(pollJobMock).toHaveBeenCalledTimes(1));
+    await act(async () => release(realJob("succeeded")));
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(pollJobMock).toHaveBeenCalledTimes(1);
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a terminal failure during recovery stops polling for good", async () => {
+    submitMock.mockResolvedValue(realReply("recovering", 201));
+    pollJobMock.mockResolvedValueOnce(realJob("failed")).mockResolvedValue(realJob("recovering"));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await waitFor(() => expect(notice()).toHaveTextContent(/couldn't be generated/i));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pollJobMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: /check status/i })).not.toBeInTheDocument();
+  });
+
+  it("losing access during recovery stops polling and never resubmits", async () => {
+    submitMock.mockResolvedValue(realReply("recovering", 201));
+    pollJobMock.mockResolvedValueOnce(realJob("recovering")).mockRejectedValue(new ApiError("forbidden", 403, null));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(await screen.findByText(/can't check on this image any more/i)).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pollJobMock).toHaveBeenCalledTimes(2);
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("never mints a new key or submits again while a recovering job is monitored", async () => {
+    submitMock.mockResolvedValue(realReply("recovering", 201));
+    let release!: (j: GatewayJob) => void;
+    pollJobMock.mockReturnValue(new Promise((r) => { release = r; }));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await waitFor(() => expect(pollJobMock).toHaveBeenCalledTimes(1));
+    expect(generateButton()).toBeDisabled();
+    fireEvent.click(generateButton()); // ignored while monitoring
+    await act(async () => release(realJob("succeeded")));
+    await screen.findByRole("img", { name: /generated by/i });
+    expect(submitMock).toHaveBeenCalledTimes(1);
+    expect(new Set(sentKeys()).size).toBe(1);
+  });
+});
+
+// =========================================================================
+//  FF-6 — the paused wording comes from the central recovering classification
+// =========================================================================
+describe("FF-6 — paused wording follows the last observed status", () => {
+  it.each([
+    ["running", /status checks paused\. your image may still be generating/i, null],
+    ["recovering", /status checks paused\. we're still working to recover your generated image/i, "Recovering"],
+    ["reticulating", /status checks paused\. your image may still be generating/i, "Status unavailable"],
+  ] as const)("last status %s → its own paused message, never success", async (last, message, label) => {
+    submitMock.mockResolvedValue(realReply("running", 202, true, { location: LOCATION, retryAfter: "2" }));
+    pollJobMock.mockResolvedValue(realJob(last));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    await waitFor(() => expect(notice()).toHaveTextContent(message));
+    expect(pollJobMock).toHaveBeenCalledTimes(90); // unchanged 3-minute window / 2 s
+    if (last !== "recovering") expect(notice()).not.toHaveTextContent(/recover/i);
+    expect(notice()).not.toHaveTextContent(/your image is ready/i);
+    expect(screen.queryByRole("img", { name: /generated by/i })).not.toBeInTheDocument();
+    if (label) expect(badge()).toHaveTextContent(label);
+    else expect(badge()).toBeNull(); // still generating: no result card yet
+    expect(screen.getByRole("button", { name: /check status/i })).toBeInTheDocument();
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+// =========================================================================
+//  CS-4.3.1 — a rate-limited request gets accurate, plain-language copy
+// =========================================================================
+describe("CS-4.3.1 — rate limiting", () => {
+  it("explains a 429 as 'too quickly', not as a plan limit, and does not retry", async () => {
+    submitMock.mockRejectedValue(new ApiError("Too many requests. Try again in a minute.", 429, null));
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(
+      await screen.findByText(/you're generating too quickly — please wait a minute and try again/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/plan's generation limit/i)).not.toBeInTheDocument();
+    expect(submitMock).toHaveBeenCalledTimes(1); // a 429 is never retried automatically
+    expect(pollJobMock).not.toHaveBeenCalled();
+  });
+});
+
+// =========================================================================
+//  CS-4.3.3 — daily image limit and unverifiable org budget
+// =========================================================================
+describe("CS-4.3.3 — financial reservation rejections", () => {
+  it("explains the daily image limit without inventing numbers, and does not retry", async () => {
+    submitMock.mockRejectedValue(
+      new ApiError("You've reached today's limit of 20 image generations.", 429, {
+        detail: "You've reached today's limit of 20 image generations. It resets at midnight UTC.",
+        scope: "image_daily",
+        code: "daily_image_limit_reached",
+        limit: 20,
+        resets_at: "2026-12-27T00:00:00+00:00",
+      }),
+    );
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(
+      await screen.findByText(/you've reached today's image-generation limit\. it resets at midnight utc\./i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/generating too quickly/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\$|credit|remaining/i)).not.toBeInTheDocument();
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("explains an unverifiable organization budget plainly, and does not retry", async () => {
+    submitMock.mockRejectedValue(
+      new ApiError("paused", 402, { detail: "paused", code: "org_budget_unverifiable" }),
+    );
+    await ready();
+    await describeImage("a latte");
+    await userEvent.click(generateButton());
+    expect(
+      await screen.findByText(/paused for your organization because its spending limit can't be verified/i),
+    ).toBeInTheDocument();
+    expect(submitMock).toHaveBeenCalledTimes(1);
+  });
+});

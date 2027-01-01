@@ -16,11 +16,13 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -30,6 +32,15 @@ from aicmo.db.base import Base
 
 class Plan(Base):
     __tablename__ = "plan"
+    # P0-4B — declare existing DB partial-unique index (no schema change).
+    __table_args__ = (
+        Index(
+            "uq_plan_one_default",
+            "is_default",
+            unique=True,
+            postgresql_where=text("(is_default = true)"),
+        ),
+    )
 
     slug: Mapped[str] = mapped_column(String(32), primary_key=True)
     display_name: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -80,6 +91,10 @@ class StripeEvent(Base):
     Account-level (not tenant data); excluded from RLS by design."""
 
     __tablename__ = "stripe_event"
+    # P0-4B — declare existing DB index (no schema change).
+    __table_args__ = (
+        Index("ix_stripe_event_organization_id", "organization_id"),
+    )
 
     event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     type: Mapped[str] = mapped_column(String(64), nullable=False)

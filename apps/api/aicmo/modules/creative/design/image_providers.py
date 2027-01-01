@@ -103,6 +103,9 @@ class ImageGenRequest:
     width: int | None = None
     height: int | None = None
     seed: int | None = None
+    # Passed through to the provider SDK's hidden-retry budget (None = SDK
+    # default). The CS-1 gateway passes 0 and owns retries itself.
+    provider_max_retries: int | None = None
 
 
 @dataclass(frozen=True)
@@ -116,8 +119,10 @@ class ImageGenResult:
     seed: int | None
     width: int | None
     height: int | None
-    cost_cents: int
+    cost_cents: int | None
     duration_ms: int
+    usage_tokens: int | None = None
+    provider_request_id: str | None = None
 
 
 class ImageGenProvider(Protocol):
@@ -160,16 +165,19 @@ class OpenAIImageGenProvider:
                 aspect_ratio=_ASPECT.get(request.aspect, "1:1"),  # type: ignore[arg-type]
                 quality="standard",
                 negative_prompt=request.negative_prompt or _DEFAULT_NEGATIVE,
+                provider_max_retries=request.provider_max_retries,
             )
         )
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         return ImageGenResult(
             image_bytes=result.image_bytes, mime=result.mime_type,
             provider=result.provider_name,
-            model=getattr(result, "model", None) or "gpt-image-1",
+            model=getattr(result, "model", None) or "gpt-image-2.6-sunburst",
             seed=request.seed, width=result.width, height=result.height,
             cost_cents=result.cost_cents,
             duration_ms=result.latency_ms or elapsed_ms,
+            usage_tokens=getattr(result, "usage_tokens", None),
+            provider_request_id=getattr(result, "provider_request_id", None),
         )
 
 

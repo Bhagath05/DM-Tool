@@ -217,9 +217,11 @@ def test_default_agent_registry_is_read_only():
     assert not any(t["name"] == "publish_scheduled_post" for t in tools)
 
 
-def test_action_registry_holds_only_the_one_consequential_tool():
+def test_action_registry_holds_only_allowlisted_consequential_tools():
+    # P0-5E.3 added `publish_creative_variant`; the registry is still an explicit,
+    # small allowlist and every tool remains consequential + approval-required.
     tools = get_action_registry().list_tools()
-    assert [t["name"] for t in tools] == ["publish_scheduled_post"]
+    assert {t["name"] for t in tools} == {"publish_scheduled_post", "publish_creative_variant"}
     assert all(t["operation_class"] == "consequential" for t in tools)
     assert all(t["approval_required"] for t in tools)
 

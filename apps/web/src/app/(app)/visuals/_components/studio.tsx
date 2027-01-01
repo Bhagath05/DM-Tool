@@ -21,6 +21,22 @@ import { GeneratorForm, type FormState } from "./generator-form";
 import { RecentList } from "./recent-list";
 import { ResultCard } from "./result-card";
 
+/** Map a failed strict-visual job to a meaningful message (distinguishes the
+ *  daily image-render cap from a provider failure via the job's error_category). */
+function visualGenerationError(e: unknown): string {
+  if (e instanceof ApiError) {
+    const category = (e.body as { category?: string } | null)?.category;
+    if (category === "VisualImageQuotaExhaustedError") {
+      return "Daily image-render limit reached. Try again tomorrow, or generate fewer slides.";
+    }
+    if (category === "VisualImageProviderFailedError") {
+      return "The image provider was unavailable. Please try again shortly.";
+    }
+    return e.message;
+  }
+  return e instanceof Error ? e.message : "Generation failed";
+}
+
 type ProfileState =
   | { kind: "loading" }
   | { kind: "missing" }
@@ -133,14 +149,17 @@ export function Studio() {
         landing_page_id: form.landing_page_id ?? undefined,
       };
       try {
-        const out = await api.visuals.generate(payload);
+        // P0-2C — visual generation runs on the worker: submit → poll → fetch
+        // the completed visual (with its auto-rendered image). The `generating`
+        // spinner covers the async duration.
+        const out = await api.visuals.generateAndAwait(payload);
         setResult(out);
         loadRecent();
       } catch (e) {
         if (e instanceof ApiError && e.status === 409) {
           setProfileState({ kind: "missing" });
         } else {
-          setError(e instanceof Error ? e.message : "Generation failed");
+          setError(visualGenerationError(e));
         }
       } finally {
         setGenerating(false);

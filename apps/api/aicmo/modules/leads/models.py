@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import ForeignKey, Index, String, Text
+from sqlalchemy import ForeignKey, Index, String, Text, desc
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -26,9 +26,20 @@ class Lead(Base, TimestampMixin, TenantMixin):
     """
 
     __tablename__ = "leads"
+    # P0-4B — declare existing DB brand composites alongside the existing
+    # user composites; drop redundant single-col brand_id index (composites
+    # lead with brand_id).
     __table_args__ = (
         Index("ix_leads_user_created", "user_id", "created_at"),
         Index("ix_leads_user_status", "user_id", "status"),
+        Index("ix_leads_brand_created", "brand_id", desc("created_at")),
+        Index("ix_leads_brand_id_created_at", "brand_id", desc("created_at")),
+        Index("ix_leads_brand_status", "brand_id", "status"),
+        Index("ix_leads_org_created", "organization_id", desc("created_at")),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

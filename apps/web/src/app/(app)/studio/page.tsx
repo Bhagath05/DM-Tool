@@ -10,6 +10,7 @@
 
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
 import { CreateHub } from "./_components/create-hub";
@@ -121,12 +122,21 @@ export default function StudioPage() {
 
       <ObjectStorageNotice />
 
-      {/* Phase 6.3 — grounded creative brief (bridge from content → design). */}
-      <div className="mb-6">
-        <CreativeBriefPanel />
-      </div>
+      {/* CS-3 — direct entry to the gateway-driven single-image workspace. */}
+      <Link
+        href="/studio/image"
+        className="mb-6 flex items-center justify-between rounded-md border border-[var(--border,#e2e8f0)] p-4 transition-colors hover:border-[var(--primary,#2563eb)]"
+      >
+        <span>
+          <span className="block text-sm font-semibold">Generate a single image</span>
+          <span className="block text-xs text-[var(--muted-foreground,#64748b)]">
+            Describe it, pick a model (or let us choose), and generate — with real cost + provenance.
+          </span>
+        </span>
+        <span aria-hidden className="text-[var(--muted-foreground,#64748b)]">→</span>
+      </Link>
 
-      {/* Campaign intake — the priority flow */}
+      {/* Campaign intake — the PRIMARY flow (P0-6B: single, obvious start). */}
       <Surface className="mb-6 p-4">
         <label className="mb-1 block text-xs font-semibold uppercase tracking-wide text-[var(--muted-foreground,#64748b)]">
           What outcome do you want?
@@ -189,6 +199,21 @@ export default function StudioPage() {
           </div>
         )}
       </Surface>
+
+      {/* P0-6B — the outcome flow above is the single primary path. The grounded
+          creative brief (Phase 6.3) is a SECONDARY, optional way to start — kept
+          but collapsed so it never competes with the primary start. */}
+      <details className="mb-6 rounded-md border border-[var(--border,#e2e8f0)]">
+        <summary className="cursor-pointer px-4 py-3 text-sm font-medium">
+          Prefer to start from a written brief?{" "}
+          <span className="font-normal text-[var(--muted-foreground,#64748b)]">
+            (optional — generates a strategy brief you can review first)
+          </span>
+        </summary>
+        <div className="border-t border-[var(--border,#e2e8f0)] p-4">
+          <CreativeBriefPanel />
+        </div>
+      </details>
 
       {error && (
         <div className="mb-4 rounded-md border border-red-300 bg-red-50 p-3 text-sm text-red-700">

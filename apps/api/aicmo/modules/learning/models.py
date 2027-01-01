@@ -19,10 +19,12 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
+    desc,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -49,6 +51,14 @@ class CampaignExperiment(Base, TimestampMixin, TenantMixin):
     """
 
     __tablename__ = "campaign_experiments"
+    # P0-4B — declare existing DB composite; drop redundant single-col brand_id index.
+    __table_args__ = (
+        Index("ix_campaign_experiments_brand_id_created_at", "brand_id", desc("created_at")),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -199,6 +209,14 @@ class LearningEvent(Base, TimestampMixin, TenantMixin):
     """
 
     __tablename__ = "learning_events"
+    # P0-4B — declare existing DB composite; drop redundant single-col brand_id index.
+    __table_args__ = (
+        Index("ix_learning_events_brand_id_created_at", "brand_id", desc("created_at")),
+    )
+
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -285,6 +303,11 @@ class LearningInsight(Base, TimestampMixin, TenantMixin):
     """
 
     __tablename__ = "learning_insights"
+    # P0-4B — declare existing DB composite index (brand_id single-col index
+    # stays; the DB keeps it, so it is not redundant here).
+    __table_args__ = (
+        Index("ix_learning_insights_brand_status", "brand_id", "status"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4

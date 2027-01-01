@@ -65,6 +65,11 @@ class ActionValidationError(ApprovalError):
     input, missing authorization)."""
 
 
+class SelfApprovalError(ApprovalError):
+    """P0-5E.3 (G1) — the requester attempted to approve their own creative
+    proposal. Default-deny separation of duties for the creative flow."""
+
+
 def _require_brand(tenant: TenantContext) -> uuid.UUID:
     if tenant.brand_id is None:
         raise ActionValidationError("A brand must be selected for consequential actions.")
@@ -228,18 +233,19 @@ async def propose_action(
 #  Read
 # ---------------------------------------------------------------------
 async def get_approval(
-    session: AsyncSession, *, tenant: TenantContext, approval_id: uuid.UUID
+    session: AsyncSession, *, tenant: TenantContext, approval_id: uuid.UUID, for_update: bool = False
 ) -> AgentActionApproval:
     brand_id = _require_brand(tenant)
-    row = (
-        await session.execute(
-            select(AgentActionApproval).where(
-                AgentActionApproval.id == approval_id,
-                AgentActionApproval.brand_id == brand_id,
-                AgentActionApproval.organization_id == tenant.organization_id,
-            )
-        )
-    ).scalar_one_or_none()
+    stmt = select(AgentActionApproval).where(
+        AgentActionApproval.id == approval_id,
+        AgentActionApproval.brand_id == brand_id,
+        AgentActionApproval.organization_id == tenant.organization_id,
+    )
+    if for_update:
+        # P0-5E.3 (G3) — lock the row so concurrent approve/reject serialize and
+        # exactly one terminal decision + one audit event can result.
+        stmt = stmt.with_for_update()
+    row = (await session.execute(stmt)).scalar_one_or_none()
     if row is None:
         # Nonexistent OR another tenant's approval → fail closed, never leak.
         raise ApprovalNotFoundError(str(approval_id))
@@ -316,10 +322,14 @@ async def approve(
     exists + input still valid + fingerprint unchanged). A human can only approve
     the precise action that was proposed; drift fails closed."""
     registry = registry or get_action_registry()
-    row = await get_approval(session, tenant=tenant, approval_id=approval_id)
+    # G3 — lock the row so a concurrent approve/reject cannot race to two decisions.
+    row = await get_approval(session, tenant=tenant, approval_id=approval_id, for_update=True)
     # Re-validate the binding BEFORE the state check so a drifted action cannot be
     # approved even while still PENDING.
     _assert_binding_current(tenant, row, registry)
+    # P0-5E.3 — creative-variant tool only: separation of duties + stale-selection
+    # binding (never changes behavior for any other consequential tool).
+    await _assert_creative_sod_and_binding(session, tenant, row)
     before = {"status": row.status}
     _transition(row, ApprovalStatus.APPROVED)  # raises if not PENDING
     row.decided_by_user_id = tenant.user_uuid
@@ -341,10 +351,33 @@ async def approve(
     return row
 
 
+async def _assert_creative_sod_and_binding(
+    session: AsyncSession, tenant: TenantContext, row: AgentActionApproval
+) -> None:
+    """Creative-variant tool ONLY: (G1) the requester cannot self-approve, and the
+    proposal's bound variant must still equal the recommendation's CURRENT
+    selection (and still exist). A changed selection is rejected here (no
+    transition, no new state) so the old proposal can never authorize a new
+    variant. No-op for every other tool."""
+    from aicmo.agent.consequential_tools import PUBLISH_CREATIVE_VARIANT
+
+    if row.tool_name != PUBLISH_CREATIVE_VARIANT:
+        return
+    if row.requested_by_user_id == tenant.user_uuid:
+        raise SelfApprovalError("You cannot approve a creative action you requested.")
+    from aicmo.modules.advisor.creative_recommendation_approval import check_bound_variant_current
+
+    reason = await check_bound_variant_current(session, tenant=tenant, action_input=row.action_input or {})
+    if reason is not None:
+        raise ApprovalStateError(f"stale creative approval: {reason} — request a new approval")
+
+
 async def reject(
     session: AsyncSession, *, tenant: TenantContext, approval_id: uuid.UUID, reason: str | None = None
 ) -> AgentActionApproval:
-    row = await get_approval(session, tenant=tenant, approval_id=approval_id)
+    # G3 — lock the row (decision serialization). Rejection has NO self-approval
+    # restriction (per the documented policy): any authorized reviewer may reject.
+    row = await get_approval(session, tenant=tenant, approval_id=approval_id, for_update=True)
     before = {"status": row.status}
     _transition(row, ApprovalStatus.REJECTED)  # raises if not PENDING
     row.decided_by_user_id = tenant.user_uuid

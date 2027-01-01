@@ -10,11 +10,11 @@ the frontend consumes via OpenAPI codegen.
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-
 
 # ---------------------------------------------------------------------
 #  Enums — kept in lock-step with:
@@ -164,3 +164,34 @@ class UpdatePreferencesPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     updates: list[PreferenceUpdate] = Field(min_length=1, max_length=64)
+
+
+# ---------------------------------------------------------------------
+#  P0-6A — delivery history + proactive-brief pause/resume
+# ---------------------------------------------------------------------
+
+
+class NotificationDeliveryView(BaseModel):
+    """One delivery-history record for the current user. Routing + status only —
+    never a message body, token, or SMTP credential."""
+
+    id: uuid.UUID
+    category: str
+    channel: str
+    status: Literal["queued", "sent", "failed", "suppressed", "skipped"]
+    recipient: str | None
+    subject: str | None
+    attempts: int
+    created_at: datetime
+    sent_at: datetime | None
+
+
+class NotificationDeliveryList(BaseModel):
+    items: list[NotificationDeliveryView]
+
+
+class WeeklyBriefState(BaseModel):
+    """Whether the current user's proactive weekly brief (weekly_digest/email) is
+    paused. ``paused`` is derived from the preference — resume re-enables it."""
+
+    paused: bool

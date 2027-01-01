@@ -273,11 +273,19 @@ function TenantProviderImpl({
         // IN-APP by RequireTenant's "Set up your workspace" card — we do NOT
         // auto-redirect to the full-screen wizard. The user stays in the
         // shell and enters the wizard only by clicking "Create workspace".
-        // Other suggested routes (e.g. /orgs/select) still redirect.
+        //
+        // P0-6B: "/dashboard" is the DEFAULT LANDING hint for a healthy
+        // workspace (see backend `_suggest_route`), NOT a routing requirement.
+        // Honoring it on every cold mount hijacked deep-links/refreshes of
+        // valid inner routes (/ai, /studio, /today/command-center, …) back to
+        // the dashboard. It must never override where the user actually
+        // navigated. Only a genuine REQUIREMENT (e.g. "/orgs/select" when an
+        // org must be chosen) still redirects.
         if (
           enforceSuggestedRoute &&
           resp.suggested_route &&
-          resp.suggested_route !== "/onboarding"
+          resp.suggested_route !== "/onboarding" &&
+          resp.suggested_route !== "/dashboard"
         ) {
           const current =
             typeof window !== "undefined" ? window.location.pathname : "";

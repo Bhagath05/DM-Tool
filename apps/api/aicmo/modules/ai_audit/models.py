@@ -15,7 +15,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, func
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, func
 from sqlalchemy.dialects.postgresql import INET, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -24,6 +24,15 @@ from aicmo.db.base import Base
 
 class AiAuditEvent(Base):
     __tablename__ = "ai_audit_events"
+    # P0-4B — declare existing DB indexes (no schema change).
+    __table_args__ = (
+        Index("ix_ai_audit_action_created", "action_type", "created_at"),
+        Index("ix_ai_audit_brand_created", "organization_id", "brand_id", "created_at"),
+        Index("ix_ai_audit_events_brand_id", "brand_id"),
+        Index("ix_ai_audit_org_created", "organization_id", "created_at"),
+        Index("ix_ai_audit_status_created", "generation_status", "created_at"),
+        Index("ix_ai_audit_user_created", "user_id", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4

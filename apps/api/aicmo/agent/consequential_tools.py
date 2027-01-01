@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import uuid
 
+from pydantic import BaseModel
+
 from aicmo.agent.registry import ToolRegistry
 from aicmo.agent.types import (
     ExecutionContext,
@@ -23,10 +25,16 @@ from aicmo.agent.types import (
     OperationClass,
     TenantScope,
     ToolDefinition,
+    ToolError,
     ToolInput,
 )
 from aicmo.modules.publishing import service as publishing_service
 from aicmo.modules.publishing.schemas import ScheduledPostResponse
+
+# P0-5E.3 — the tool name a creative-variant approval binds to. Exported so the
+# approval service can scope its creative-specific checks (SoD / stale binding)
+# to this tool without changing behavior for any other consequential tool.
+PUBLISH_CREATIVE_VARIANT = "publish_creative_variant"
 
 # The RBAC slug the publishing module itself requires to publish content.
 _PUBLISH_PERMISSION = "content.create"
@@ -72,7 +80,53 @@ PUBLISH_SCHEDULED_POST = ToolDefinition(
     autonomy_action_type=_PUBLISH_ACTION_TYPE,
 )
 
-CONSEQUENTIAL_TOOLS: list[ToolDefinition] = [PUBLISH_SCHEDULED_POST]
+class PublishCreativeVariantInput(ToolInput):
+    """P0-5E.3 — the EXACT selected creative variant an approval authorizes. Every
+    field is server-derived from the authoritative persisted CreativeRecommendation
+    at proposal time (never client-supplied), and all are folded into the
+    fingerprint — so changing the selection changes the action's identity."""
+
+    generation_job_id: uuid.UUID
+    creative_recommendation_id: uuid.UUID
+    result_kind: str
+    result_id: uuid.UUID
+    variant_key: str
+
+
+class PublishCreativeVariantResult(BaseModel):
+    published: bool = False
+
+
+async def _publish_creative_variant(
+    ctx: ExecutionContext, inp: PublishCreativeVariantInput
+) -> PublishCreativeVariantResult:
+    # P0-5E.3 implements APPROVAL only. Execution (actually publishing the selected
+    # variant) is a separate, later milestone — the handler refuses to run so that
+    # even a direct /execute can NEVER publish from this milestone. A ToolError is
+    # recorded as FAILED by the approval service; nothing is published.
+    raise ToolError(
+        "Publishing a selected creative variant is not enabled yet; approval authorizes it only."
+    )
+
+
+PUBLISH_CREATIVE_VARIANT_TOOL = ToolDefinition(
+    name=PUBLISH_CREATIVE_VARIANT,
+    description="Publish the human-selected creative variant for a generated result.",
+    category="publishing",
+    operation_class=OperationClass.CONSEQUENTIAL,
+    input_schema=PublishCreativeVariantInput,
+    output_schema=PublishCreativeVariantResult,
+    handler=_publish_creative_variant,
+    permission=_PUBLISH_PERMISSION,
+    tenant_scope=TenantScope.BRAND,
+    approval_required=True,
+    idempotency=Idempotency.REQUIRED,
+    provenance=True,
+    provenance_note="Binds the exact selected variant; execution deferred.",
+    autonomy_action_type=_PUBLISH_ACTION_TYPE,
+)
+
+CONSEQUENTIAL_TOOLS: list[ToolDefinition] = [PUBLISH_SCHEDULED_POST, PUBLISH_CREATIVE_VARIANT_TOOL]
 
 _ACTION_REGISTRY: ToolRegistry | None = None
 

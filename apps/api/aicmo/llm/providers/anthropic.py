@@ -84,4 +84,5 @@ class AnthropicProvider(LLMProvider):
                 input_tokens=resp.usage.input_tokens,
                 output_tokens=resp.usage.output_tokens,
             ),
+            provider_reference=getattr(resp, "id", None),
         )

@@ -124,14 +124,31 @@ class LLMRouter:
             max_tokens=max_tokens,
         )
 
+        # P0-4F.17C: record this LLM call in the durable provider-operation
+        # ledger (no-op outside a generation job). The ledger commits
+        # ``submitted`` before the call and the outcome after, so a crash in the
+        # provider-success→commit window is recoverable WITHOUT silently
+        # re-invoking a paid provider. Local import avoids an import cycle.
+        from aicmo.modules.generation.provider_ops import record_provider_operation
+
         # Local Ollama routing is capability-gated + fallback-aware (Phase 7.19);
         # every other provider keeps the exact prior behaviour.
-        if chosen_provider == "ollama":
-            return await self._generate_via_ollama(task=task, model=chosen_model, call=call)
-
-        return await self._provider(chosen_provider).generate_structured(
-            model=chosen_model, **call
-        )
+        async with record_provider_operation(
+            "llm", provider=chosen_provider, model=chosen_model
+        ) as _op:
+            if chosen_provider == "ollama":
+                result = await self._generate_via_ollama(
+                    task=task, model=chosen_model, call=call
+                )
+            else:
+                result = await self._provider(chosen_provider).generate_structured(
+                    model=chosen_model, **call
+                )
+            # P0-4F.17D: capture the provider response id for the ledger (never
+            # the response body); None when the provider supplies none.
+            if _op is not None:
+                _op.provider_reference = getattr(result, "provider_reference", None)
+            return result
 
     async def _generate_via_ollama(
         self, *, task: str | None, model: str, call: dict[str, Any]

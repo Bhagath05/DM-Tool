@@ -158,4 +158,7 @@ class GoogleProvider(LLMProvider):
                 input_tokens=(usage.prompt_token_count if usage else 0) or 0,
                 output_tokens=(usage.candidates_token_count if usage else 0) or 0,
             ),
+            # google-genai may expose a response id depending on version; capture
+            # it when present, else leave None (no fabricated reference).
+            provider_reference=getattr(resp, "response_id", None),
         )
