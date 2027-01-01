@@ -21,3 +21,15 @@
 #   historical occurrence that remains in this branch's commit history.
 aa1ae5fc520c2c995bfe15903ef1431170ece5c6:.github/workflows/security.yml:postgres-url-with-password:143
 aa1ae5fc520c2c995bfe15903ef1431170ece5c6:.github/workflows/security.yml:postgres-url-with-password:144
+#
+# Why these three are exempt (Creative Studio CS-4.1b.5.1 / CS-4.3.1 / CS-4.1b.4):
+#   - The two `postgres-url-with-password` findings are the same development-only
+#     PLACEHOLDER credential described above, quoted in the recorded test commands
+#     of two milestone reports. They point at a developer's disposable localhost
+#     test cluster, not at any shared or production database.
+#   - The `generic-api-key` finding is a fixed UUID used as an Idempotency-Key in
+#     a frontend unit test (apps/web/src/lib/api.gateway.test.ts). It is a request
+#     de-duplication key for a mocked fetch, not a credential.
+c63116d7cd29f29142f421db4e683f6691457207:docs/production/CS-4.3.1_GATEWAY_ABUSE_CONTROLS.md:postgres-url-with-password:163
+da85230afd29483184a1e74a9eedee1a04ec8372:docs/production/CS-4.1b.5.1_CORRECTIVE_RELIABILITY_FIXES.md:postgres-url-with-password:230
+b3bc6db93a5f4d872dc5d670b3cafa03edd60b8d:apps/web/src/lib/api.gateway.test.ts:generic-api-key:15
